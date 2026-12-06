@@ -1,0 +1,9 @@
+.lake/
+target/
+.build/
+.swiftpm/
+.DS_Store
+*.xcodeproj/
+macos/Frameworks/
+macos/Info-App.plist
+macos/Info-Tunnel.plist

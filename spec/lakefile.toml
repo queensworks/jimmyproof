@@ -1,0 +1,11 @@
+name = "jimmyproof"
+version = "0.2.0"
+defaultTargets = ["jimmyproofc"]
+moreLeanArgs = ["-DwarningAsError=true"]
+
+[[lean_lib]]
+name = "Spec"
+
+[[lean_exe]]
+name = "jimmyproofc"
+root = "Main"

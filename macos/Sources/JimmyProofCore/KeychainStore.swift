@@ -1,0 +1,70 @@
+import Foundation
+import Security
+
+public enum KeychainStore {
+    private static let service = "com.jimmyproof.vpn"
+
+    /// Resolves `$(AppIdentifierPrefix)group.com.jimmyproof.vpn` from the signed app/extension Info.plist.
+    /// Returns `nil` in unsigned/unprovisioned builds so dev runs don't fail with `-34018`.
+    private static var resolvedAccessGroup: String? {
+        guard let g = Bundle.main.object(forInfoDictionaryKey: "KeychainAccessGroup") as? String,
+              !g.isEmpty, !g.contains("$("), g != "group.com.jimmyproof.vpn",
+              g.hasSuffix(".group.com.jimmyproof.vpn") else { return nil }
+        return g
+    }
+
+    /// Least-privilege Keychain separation (JP-08):
+    /// Only `clientProfileJson` is shared with `TunnelExtension`; all cloud/deployment credentials stay app-only.
+    public enum Key: String {
+        case doApiToken = "do_api_token"
+        case releaseUrl = "release_url"
+        case releaseSha512 = "release_sha512"
+        case activeBoxJson = "active_box_json"
+        case pendingBoxJson = "pending_box_json"
+        case clientProfileJson = "client_profile_json"
+
+        var isSharedWithTunnel: Bool { self == .clientProfileJson }
+    }
+
+    private static func baseQuery(_ key: Key) -> [String: Any] {
+        var q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: key.rawValue,
+        ]
+        if key.isSharedWithTunnel, let group = resolvedAccessGroup {
+            q[kSecAttrAccessGroup as String] = group
+            q[kSecUseDataProtectionKeychain as String] = true
+        }
+        return q
+    }
+
+    public static func save(_ value: String, for key: Key) throws {
+        let data = Data(value.utf8)
+        let q = baseQuery(key)
+        let upd = SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if upd == errSecSuccess { return }
+        if upd != errSecItemNotFound { throw NSError(domain: NSOSStatusErrorDomain, code: Int(upd)) }
+        var add = q
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        let st = SecItemAdd(add as CFDictionary, nil)
+        guard st == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(st)) }
+    }
+
+    public static func load(for key: Key) -> String? {
+        var q = baseQuery(key)
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+
+    public static func delete(for key: Key) throws {
+        let st = SecItemDelete(baseQuery(key) as CFDictionary)
+        guard st == errSecSuccess || st == errSecItemNotFound else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(st))
+        }
+    }
+}

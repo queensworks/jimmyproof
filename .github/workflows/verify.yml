@@ -1,0 +1,112 @@
+name: Verify & Release JimmyProof
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-lean-and-codegen:
+    name: Verify Lean 4 Proofs, Multi-Target Codegen Parity, nftables & cloud-init
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned elan (v4.1.2) & Lean 4 toolchain
+        run: |
+          curl -fsSL https://github.com/leanprover/elan/releases/download/v4.1.2/elan-x86_64-unknown-linux-gnu.tar.gz -o /tmp/elan.tar.gz
+          tar -xzf /tmp/elan.tar.gz -C /tmp
+          /tmp/elan-init -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build Lean 4 (warnings-as-errors), check codegen diff, validate nftables & cloud-init
+        working-directory: spec
+        run: |
+          lake build
+          .lake/build/bin/jimmyproofc check
+          .lake/build/bin/jimmyproofc emit-all /tmp/jp-gen
+          diff -u ../rust/src/verified_core.rs /tmp/jp-gen/rust/src/verified_core.rs
+          diff -u ../macos/Sources/JimmyProofCore/VerifiedSpec.swift /tmp/jp-gen/macos/Sources/JimmyProofCore/VerifiedSpec.swift
+          echo '{"peers":[]}' > /tmp/dummy-server.json
+          .lake/build/bin/jimmyproofc emit-server \
+            https://github.com/queensworks/jimmyproof/releases/download/v0.2.0/jimmyproof-server \
+            $(printf '0%.0s' {1..128}) /tmp/dummy-server.json /tmp/jp-srv
+          sudo apt-get update -qq && sudo apt-get install -y -qq nftables cloud-init
+          sudo nft -c -f /tmp/jp-srv/nftables.conf
+          cloud-init schema --config-file /tmp/jp-srv/cloud-init.yaml
+
+  verify-rust-and-kani:
+    name: Rust Tests, Kani Translation Validation & Static Musl Build
+    needs: verify-lean-and-codegen
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl-tools & pinned Kani (0.68.0)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          cargo install --locked --version 0.68.0 kani-verifier
+          cargo kani setup
+      - name: Run Kani MIR proofs on Lean-generated verified_core.rs & FFI guards
+        working-directory: rust
+        run: cargo kani --lib
+      - name: Run Rust MLKEM1024, ML-DSA-87 & AES-128 downgrade-rejection tests
+        working-directory: rust
+        run: cargo test --locked
+      - name: Build static musl release server + SHA-512
+        working-directory: rust
+        run: |
+          cargo build --release --locked --bin jimmyproof-server --target x86_64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/jimmyproof-server ../jimmyproof-server-linux-x86_64
+          (cd .. && sha512sum jimmyproof-server-linux-x86_64 > jimmyproof-server-linux-x86_64.sha512)
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: jimmyproof-server-linux
+          path: |
+            jimmyproof-server-linux-x86_64
+            jimmyproof-server-linux-x86_64.sha512
+
+  verify-macos-swift:
+    name: macOS XCFramework, XcodeGen & Full TunnelExtension Link Check
+    needs: verify-lean-and-codegen
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Build JimmyProofCore, JimmyProofApp & XCFramework
+        working-directory: macos
+        run: |
+          swift build
+          ./build-xcframework.sh
+      - name: Generate Xcode project and link JimmyProofApp + TunnelExtension
+        working-directory: macos
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -project JimmyProof.xcodeproj -scheme JimmyProofApp \
+            -destination 'platform=macOS,arch=arm64' CODE_SIGNING_ALLOWED=NO build
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [verify-rust-and-kani, verify-macos-swift]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: jimmyproof-server-linux
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            jimmyproof-server-linux-x86_64
+            jimmyproof-server-linux-x86_64.sha512

@@ -1,0 +1,54 @@
+name: JimmyProof
+options:
+  bundleIdPrefix: com.jimmyproof
+  deploymentTarget:
+    macOS: "14.0"
+targets:
+  JimmyProofCore:
+    type: framework
+    platform: macOS
+    sources: [Sources/JimmyProofCore]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+  JimmyProofApp:
+    type: application
+    platform: macOS
+    sources: [Sources/JimmyProofApp]
+    info:
+      path: Info-App.plist
+      properties:
+        LSUIElement: true
+        KeychainAccessGroup: "$(AppIdentifierPrefix)group.com.jimmyproof.vpn"
+    entitlements:
+      path: Entitlements/JimmyProofApp.entitlements
+    dependencies:
+      - target: JimmyProofCore
+      - target: TunnelExtension
+        embed: true
+      - framework: Frameworks/JimmyProofTunnel.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jimmyproof.vpn
+  TunnelExtension:
+    type: app-extension
+    platform: macOS
+    sources: [Sources/TunnelExtension]
+    info:
+      path: Info-Tunnel.plist
+      properties:
+        KeychainAccessGroup: "$(AppIdentifierPrefix)group.com.jimmyproof.vpn"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).PacketTunnelProvider"
+    entitlements:
+      path: Entitlements/TunnelExtension.entitlements
+    dependencies:
+      - target: JimmyProofCore
+      - framework: Frameworks/JimmyProofTunnel.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jimmyproof.vpn.tunnel
+        LD_RUNPATH_SEARCH_PATHS: ["$(inherited)", "@executable_path/../../../../Frameworks"]

@@ -1,0 +1,147 @@
+import Spec.Net
+import Spec.Firewall
+
+namespace Spec
+
+/-! ## Single-Source Sealed `CloudInit` AST -/
+
+inductive BootPhase | bootcmd | writeFiles | sshdStart | runcmd deriving DecidableEq, Repr
+def BootPhase.ord : BootPhase → Nat | .bootcmd => 0 | .writeFiles => 1 | .sshdStart => 2 | .runcmd => 3
+
+inductive BootAction
+  | maskSshAndTtyNow
+  | installAndLoadNftables (nftConf : String)
+  | installVerifyAndStartVpn (url : String) (sha512Hex : String)
+  deriving DecidableEq, Repr
+
+structure BootStep where
+  phase  : BootPhase
+  action : BootAction
+  deriving DecidableEq, Repr
+
+def isHexChar (c : Char) : Bool :=
+  ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f') || ('A' ≤ c && c ≤ 'F')
+
+def isValidSha512Hex (s : String) : Bool :=
+  s.length == 128 && s.toList.all isHexChar
+
+def isSafeUrlChar (c : Char) : Bool :=
+  ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') || ('0' ≤ c && c ≤ '9') ||
+  c == ':' || c == '/' || c == '.' || c == '-' || c == '_' || c == '~'
+
+def isSafeHttpsUrl (s : String) : Bool :=
+  s.startsWith "https://" && s.length > 8 && s.toList.all isSafeUrlChar
+
+/-- Reject C0/C1 control chars (except LF/TAB) and non-LF YAML line breaks (`\r`, NEL, LS, PS). -/
+def isSafeBlockText (s : String) : Bool :=
+  s.toList.all fun c =>
+    let n := c.toNat
+    (n == 0x09 || n == 0x0A || n ≥ 0x20) &&
+    !(0x7F ≤ n && n ≤ 0x9F) && n != 0x2028 && n != 0x2029
+
+theorem safe_url_forbids_quote_and_newline (s : String) (h : isSafeHttpsUrl s = true) :
+    '\'' ∉ s.toList ∧ '\n' ∉ s.toList ∧ '$' ∉ s.toList := by
+  unfold isSafeHttpsUrl at h
+  simp only [Bool.and_eq_true, List.all_eq_true] at h
+  refine ⟨?_, ?_, ?_⟩
+  · intro hIn; have := h.2 '\'' hIn; simp [isSafeUrlChar] at this
+  · intro hIn; have := h.2 '\n' hIn; simp [isSafeUrlChar] at this
+  · intro hIn; have := h.2 '$' hIn; simp [isSafeUrlChar] at this
+
+def sealedBootPlan (nftConf url sha512 : String) : List BootStep :=
+  [ { phase := .bootcmd, action := .maskSshAndTtyNow }
+  , { phase := .bootcmd, action := .installAndLoadNftables nftConf }
+  , { phase := .runcmd,  action := .installVerifyAndStartVpn url sha512 }
+  ]
+
+private def indentBlock (spaces : Nat) (text : String) : String :=
+  let pad := String.ofList (List.replicate spaces ' ')
+  String.intercalate "\n" ((text.splitOn "\n").map (pad ++ ·))
+
+def renderBootActionYaml : BootAction → String
+  | .maskSshAndTtyNow =>
+    "  - - /bin/sh\n    - -eu\n    - -c\n    - |\n      systemctl mask --now ssh ssh.socket sshd getty@tty1.service serial-getty@ttyS0.service 2>/dev/null || true\n      rm -rf /root/.ssh /home/*/.ssh /etc/ssh/ssh_host_*\n      passwd -l root || true\n      usermod -s /usr/sbin/nologin root || true"
+  | .installAndLoadNftables nftConf =>
+    let nftInd := indentBlock 6 nftConf
+    s!"  - - /bin/sh\n    - -eu\n    - -c\n    - |\n      command -v nft >/dev/null 2>&1 || (for i in 1 2 3; do apt-get update -qq && apt-get install -y -qq nftables && break; sleep 3; done)\n      cat <<'NFTEOF' > /etc/nftables.conf\n{nftInd}\n      NFTEOF\n      chmod 0600 /etc/nftables.conf\n      nft -f /etc/nftables.conf\n      nft list chain inet jimmyproof input | grep -q 'policy drop'\n      nft list chain inet jimmyproof forward | grep -q 'policy drop'\n      systemctl enable --now nftables\n      cat <<'SYSEOF' > /etc/sysctl.d/99-jimmyproof.conf\n      net.ipv4.ip_forward = 1\n      net.ipv6.conf.all.disable_ipv6 = 1\n      net.ipv6.conf.default.disable_ipv6 = 1\n      net.ipv4.conf.all.rp_filter = 1\n      net.ipv4.icmp_echo_ignore_all = 1\n      SYSEOF\n      sysctl --system"
+  | .installVerifyAndStartVpn url sha512 =>
+    s!"  - - /bin/sh\n    - -eu\n    - -c\n    - |\n      umask 077\n      nft list chain inet jimmyproof input | grep -q 'policy drop'\n      nft list chain inet jimmyproof forward | grep -q 'policy drop'\n      tmp=$(mktemp /usr/local/bin/.jimmyproof-server.XXXXXX)\n      trap 'rm -f \"$tmp\"' EXIT\n      curl -fsSL --retry 5 --retry-all-errors --proto '=https' --tlsv1.3 -o \"$tmp\" '{url}'\n      printf '%s  %s\\n' '{sha512}' \"$tmp\" | sha512sum -c -\n      chmod 0555 \"$tmp\"\n      chown root:root \"$tmp\"\n      mv -f \"$tmp\" /usr/local/bin/jimmyproof-server\n      printf '%s  %s\\n' '{sha512}' '/usr/local/bin/jimmyproof-server' > /etc/jimmyproof/server.sha512\n      chmod 0400 /etc/jimmyproof/server.sha512\n      systemctl daemon-reload\n      systemctl enable --now jimmyproof-server.service"
+
+def renderCloudInitBody (url sha512 nftConf serverJson : String) : String :=
+  let plan := sealedBootPlan nftConf url sha512
+  let bootItems := plan.filter (·.phase == .bootcmd) |>.map (fun s => renderBootActionYaml s.action)
+  let runItems  := plan.filter (·.phase == .runcmd)  |>.map (fun s => renderBootActionYaml s.action)
+  let cfgInd := indentBlock 6 serverJson
+  s!"#cloud-config
+package_update: false
+package_upgrade: false
+ssh_pwauth: false
+ssh_deletekeys: false
+disable_root: true
+write_files:
+  - path: /etc/jimmyproof/server.json
+    permissions: '0400'
+    content: |2
+{cfgInd}
+  - path: /etc/systemd/system/jimmyproof-server.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=JimmyProof Sealed PQ VPN
+      After=network-online.target nftables.service
+      [Service]
+      DynamicUser=yes
+      LoadCredential=server.json:/etc/jimmyproof/server.json
+      ExecStartPre=+/bin/sh -eu -c 'nft list chain inet jimmyproof input | grep -q \"policy drop\" && nft list chain inet jimmyproof forward | grep -q \"policy drop\"'
+      ExecStartPre=+/usr/bin/sha512sum -c /etc/jimmyproof/server.sha512
+      ExecStart=/usr/local/bin/jimmyproof-server %d/server.json
+      Restart=always
+      NoNewPrivileges=yes
+      ProtectSystem=strict
+      ProtectHome=yes
+      ProtectKernelTunables=yes
+      ProtectKernelModules=yes
+      PrivateTmp=yes
+      LockPersonality=yes
+      RestrictNamespaces=yes
+      RestrictAddressFamilies=AF_INET AF_NETLINK
+      SystemCallFilter=@system-service
+      MemoryDenyWriteExecute=yes
+      CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+      AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+      [Install]
+      WantedBy=multi-user.target
+bootcmd:
+{String.intercalate "\n" bootItems}
+runcmd:
+{String.intercalate "\n" runItems}
+"
+
+def renderCloudInit (url sha512 nftConf serverJson : String) : Option String :=
+  if !isSafeHttpsUrl url || !isValidSha512Hex sha512 || !isSafeBlockText nftConf || !isSafeBlockText serverJson then none
+  else
+    let yaml := renderCloudInitBody url sha512 nftConf serverJson
+    if yaml.utf8ByteSize < 65536 then some yaml else none
+
+theorem zero_unfiltered_boot_window (nft url sha : String) :
+    ∀ s ∈ sealedBootPlan nft url sha,
+      (s.action = .maskSshAndTtyNow ∨ s.action = .installAndLoadNftables nft) →
+        s.phase.ord < BootPhase.writeFiles.ord ∧ s.phase.ord < BootPhase.sshdStart.ord := by
+  intro s hs hAct
+  simp [sealedBootPlan] at hs
+  rcases hs with rfl | rfl | rfl <;> simp_all [BootPhase.ord]
+
+theorem supply_chain_and_size_verified (url sha nft cfg yaml : String)
+    (h : renderCloudInit url sha nft cfg = some yaml) :
+    isSafeHttpsUrl url = true ∧ isValidSha512Hex sha = true ∧
+    isSafeBlockText nft = true ∧ isSafeBlockText cfg = true ∧ yaml.utf8ByteSize < 65536 := by
+  unfold renderCloudInit at h
+  by_cases hV : (!isSafeHttpsUrl url || !isValidSha512Hex sha || !isSafeBlockText nft || !isSafeBlockText cfg) = true
+  · simp [hV] at h
+  · by_cases hS : (renderCloudInitBody url sha nft cfg).utf8ByteSize < 65536
+    · simp [hV, hS] at h; subst h
+      simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false] at hV
+      exact ⟨hV.1.1.1, hV.1.1.2, hV.1.2, hV.2, hS⟩
+    · simp [hV, hS] at h
+
+end Spec
