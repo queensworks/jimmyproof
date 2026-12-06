@@ -9,6 +9,7 @@ use anyhow::{bail, Result};
 use ::aws_lc_rs::signature::{KeyPair as _, ParsedPublicKey, PqdsaKeyPair, ML_DSA_87, ML_DSA_87_SIGNING};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{aws_lc_rs, verify_tls13_signature, CryptoProvider};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -134,9 +135,9 @@ fn transcript(
 }
 
 fn parse_pem(cert_pem: &str, key_pem: &str) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_bytes()).collect::<Result<_, _>>()?;
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(cert_pem.as_bytes()).collect::<Result<_, _>>()?;
     if certs.is_empty() { bail!("no cert in PEM"); }
-    let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())?.ok_or_else(|| anyhow::anyhow!("no key in PEM"))?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())?;
     Ok((certs, key))
 }
 
