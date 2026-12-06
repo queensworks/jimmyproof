@@ -15,10 +15,13 @@ jobs:
     name: Verify Lean 4 Proofs, Multi-Target Codegen Parity, nftables & cloud-init
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Install pinned elan (v4.1.2) & Lean 4 toolchain
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install SHA-512-verified elan (v4.1.2) & Lean 4 toolchain
         run: |
           curl -fsSL https://github.com/leanprover/elan/releases/download/v4.1.2/elan-x86_64-unknown-linux-gnu.tar.gz -o /tmp/elan.tar.gz
+          printf '%s  %s\n' \
+            'bbc9b0be87b67e55307e5b382e8853385a5521a6b00ee71046df20d49b47e719edf2bd33c8c37cc08fba52c48bcddc802340f942920fbd6050e932842742ebe1' \
+            '/tmp/elan.tar.gz' | sha512sum -c -
           tar -xzf /tmp/elan.tar.gz -C /tmp
           /tmp/elan-init -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
@@ -39,19 +42,24 @@ jobs:
           cloud-init schema --config-file /tmp/jp-srv/cloud-init.yaml
 
   verify-rust-and-kani:
-    name: Rust Tests, Kani Translation Validation & Static Musl Build
+    name: Supply-Chain Audit, Rust Tests, Kani MIR & Static Musl Build
     needs: verify-lean-and-codegen
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: "1.100.1"
           targets: x86_64-unknown-linux-musl
-      - name: Install musl-tools & pinned Kani (0.68.0)
+      - name: Install musl-tools, pinned cargo-deny (0.22.3) & pinned Kani (0.68.0)
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          cargo install --locked --version 0.22.3 cargo-deny
           cargo install --locked --version 0.68.0 kani-verifier
           cargo kani setup
+      - name: Run cargo-deny (RustSec advisories, licenses, bans, sources)
+        working-directory: rust
+        run: cargo deny check
       - name: Run Kani MIR proofs on Lean-generated verified_core.rs & FFI guards
         working-directory: rust
         run: cargo kani --lib
@@ -64,7 +72,7 @@ jobs:
           cargo build --release --locked --bin jimmyproof-server --target x86_64-unknown-linux-musl
           cp target/x86_64-unknown-linux-musl/release/jimmyproof-server ../jimmyproof-server-linux-x86_64
           (cd .. && sha512sum jimmyproof-server-linux-x86_64 > jimmyproof-server-linux-x86_64.sha512)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: jimmyproof-server-linux
@@ -73,24 +81,29 @@ jobs:
             jimmyproof-server-linux-x86_64.sha512
 
   verify-macos-swift:
-    name: macOS XCFramework, XcodeGen & Full TunnelExtension Link Check
+    name: macOS XCFramework, SHA-512 XcodeGen & Full TunnelExtension Link Check
     needs: verify-lean-and-codegen
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: "1.100.1"
           targets: aarch64-apple-darwin
       - name: Build JimmyProofCore, JimmyProofApp & XCFramework
         working-directory: macos
         run: |
           swift build
           ./build-xcframework.sh
-      - name: Generate Xcode project and link JimmyProofApp + TunnelExtension
+      - name: Verify XcodeGen (v2.49.0) by SHA-512 and link JimmyProofApp + TunnelExtension
         working-directory: macos
         run: |
-          brew install xcodegen
-          xcodegen generate
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.artifactbundle.zip -o /tmp/xcodegen.zip
+          printf '%s  %s\n' \
+            '6edc959cfcf26a56b8948423236bfced6b9a8c978e9e839e43425a3b17779cc20a7294073f3f54008b48db41b10add28865a114ae85481a833cec49021de9050' \
+            '/tmp/xcodegen.zip' | shasum -a 512 -c -
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
+          /tmp/xcodegen/xcodegen.artifactbundle/xcodegen-2.49.0-macosx/bin/xcodegen generate
           xcodebuild -project JimmyProof.xcodeproj -scheme JimmyProofApp \
             -destination 'platform=macOS,arch=arm64' CODE_SIGNING_ALLOWED=NO build
 
@@ -102,10 +115,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: jimmyproof-server-linux
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             jimmyproof-server-linux-x86_64
