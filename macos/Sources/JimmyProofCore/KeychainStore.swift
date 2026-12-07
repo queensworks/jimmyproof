@@ -52,13 +52,21 @@ public enum KeychainStore {
         guard st == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(st)) }
     }
 
-    public static func load(for key: Key) -> String? {
+    public static func loadStrict(for key: Key) throws -> String? {
         var q = baseQuery(key)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: AnyObject?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
-        return String(data: d, encoding: .utf8)
+        let st = SecItemCopyMatching(q as CFDictionary, &out)
+        if st == errSecItemNotFound { return nil }
+        guard st == errSecSuccess, let d = out as? Data, let s = String(data: d, encoding: .utf8) else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(st))
+        }
+        return s
+    }
+
+    public static func load(for key: Key) -> String? {
+        try? loadStrict(for: key)
     }
 
     public static func delete(for key: Key) throws {

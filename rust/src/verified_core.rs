@@ -67,7 +67,7 @@ const CLOUD_INIT_P1: &str = r####"
       [Service]
       DynamicUser=yes
       LoadCredential=server.json:/etc/jimmyproof/server.json
-      ExecStartPre=+/bin/sh -eu -c 'nft list chain inet jimmyproof input | grep -q "policy drop" && nft list chain inet jimmyproof forward | grep -q "policy drop"'
+      ExecStartPre=+/usr/bin/python3 -c 'import json,subprocess,sys; r=json.loads(subprocess.check_output(["nft","-j","list","table","inet","jimmyproof"]))["nftables"]; ch={x["chain"]["name"]:x["chain"].get("policy") for x in r if "chain" in x}; sys.exit(0 if ch.get("input")=="drop" and ch.get("forward")=="drop" else 1)'
       ExecStartPre=+/usr/bin/sha512sum -c /etc/jimmyproof/server.sha512
       ExecStart=/usr/local/bin/jimmyproof-server %d/server.json
       Restart=always
@@ -125,6 +125,7 @@ bootcmd:
           }
           chain output {
               type filter hook output priority 0; policy accept;
+              ip daddr 169.254.0.0/16 drop
           }
       }
       table ip jimmyproof_nat {
@@ -137,8 +138,7 @@ bootcmd:
       NFTEOF
       chmod 0600 /etc/nftables.conf
       nft -f /etc/nftables.conf
-      nft list chain inet jimmyproof input | grep -q 'policy drop'
-      nft list chain inet jimmyproof forward | grep -q 'policy drop'
+      python3 -c 'import json,subprocess,sys; r=json.loads(subprocess.check_output(["nft","-j","list","table","inet","jimmyproof"]))["nftables"]; ch={x["chain"]["name"]:x["chain"].get("policy") for x in r if "chain" in x}; sys.exit(0 if ch.get("input")=="drop" and ch.get("forward")=="drop" else 1)'
       systemctl enable --now nftables
       cat <<'SYSEOF' > /etc/sysctl.d/99-jimmyproof.conf
       net.ipv4.ip_forward = 1
@@ -154,8 +154,7 @@ runcmd:
     - -c
     - |
       umask 077
-      nft list chain inet jimmyproof input | grep -q 'policy drop'
-      nft list chain inet jimmyproof forward | grep -q 'policy drop'
+      python3 -c 'import json,subprocess,sys; r=json.loads(subprocess.check_output(["nft","-j","list","table","inet","jimmyproof"]))["nftables"]; ch={x["chain"]["name"]:x["chain"].get("policy") for x in r if "chain" in x}; sys.exit(0 if ch.get("input")=="drop" and ch.get("forward")=="drop" else 1)'
       tmp=$(mktemp /usr/local/bin/.jimmyproof-server.XXXXXX)
       trap 'rm -f "$tmp"' EXIT
       curl -fsSL --retry 5 --retry-all-errors --proto '=https' --tlsv1.3 -o "$tmp" '"####;
@@ -170,6 +169,7 @@ const CLOUD_INIT_P4: &str = r####"' '/usr/local/bin/jimmyproof-server' > /etc/ji
       chmod 0400 /etc/jimmyproof/server.sha512
       systemctl daemon-reload
       systemctl enable --now jimmyproof-server.service
+      rm -f /var/lib/cloud/instance/user-data* /var/lib/cloud/instances/*/user-data* 2>/dev/null || true
 "####;
 
 pub fn render_verified_cloud_init(url: &str, sha512: &str, server_json: &str) -> Option<String> {

@@ -30,6 +30,7 @@ inductive NftRule where
   | clampTcpMss (mss : UInt16)
   | acceptFwd (iif oif : Iface) (srcCidr : Cidr)
   | acceptReturn (iif oif : Iface) (dstCidr : Cidr)
+  | dropDst (cidr : Cidr)
   | dropAll
   deriving DecidableEq, Repr
 
@@ -47,7 +48,17 @@ def evalChain (rules : List NftRule) (p : Packet) : Verdict :=
     | .clampTcpMss _        => evalChain rs p
     | .acceptFwd i o src    => if p.iif == i && p.oif == o && p.srcIp.inCidr src then .accept else evalChain rs p
     | .acceptReturn i o dst => if p.iif == i && p.oif == o && p.state == .estRel && p.dstIp.inCidr dst then .accept else evalChain rs p
+    | .dropDst c            => if p.dstIp.inCidr c then .drop else evalChain rs p
     | .dropAll              => .drop
+
+def evalOutputChain (rules : List NftRule) (p : Packet) : Verdict :=
+  match rules with
+  | [] => .accept
+  | r :: rs =>
+    match r with
+    | .dropDst c => if p.dstIp.inCidr c then .drop else evalOutputChain rs p
+    | .dropAll   => .drop
+    | _          => evalOutputChain rs p
 
 def renderNftRule : NftRule → String
   | .acceptIif i          => s!"        iifname \"{i}\" accept"
@@ -61,6 +72,7 @@ def renderNftRule : NftRule → String
   | .clampTcpMss mss      => s!"        tcp flags & (syn | rst) == syn tcp option maxseg size > {mss} tcp option maxseg size set {mss}"
   | .acceptFwd i o src    => s!"        iifname \"{i}\" oifname \"{o}\" ip saddr {src} accept"
   | .acceptReturn i o dst => s!"        iifname \"{i}\" oifname \"{o}\" ct state established,related ip daddr {dst} accept"
+  | .dropDst c            => s!"        ip daddr {c} drop"
   | .dropAll              => "        drop"
 
 def inputChainAST : List NftRule :=
@@ -81,9 +93,14 @@ def forwardChainAST : List NftRule :=
   , .dropAll
   ]
 
+def outputChainAST : List NftRule :=
+  [ .dropDst ⟨⟨169, 254, 0, 0⟩, 16⟩
+  ]
+
 def renderNftables : String :=
   let inLines  := String.intercalate "\n" (inputChainAST.map renderNftRule)
   let fwdLines := String.intercalate "\n" (forwardChainAST.map renderNftRule)
+  let outLines := String.intercalate "\n" (outputChainAST.map renderNftRule)
   s!"#!/usr/sbin/nft -f
 # Generated from Spec.Firewall AST (Lean 4). DO NOT EDIT.
 flush ruleset
@@ -98,6 +115,7 @@ table inet jimmyproof \{
     }
     chain output \{
         type filter hook output priority 0; policy accept;
+{outLines}
     }
 }
 table ip jimmyproof_nat \{
@@ -136,6 +154,10 @@ theorem forbidden_egress_dropped (p : Packet) (hTun : p.iif = .tun0) (hForb : p.
 theorem do_imds_unreachable (p : Packet) (hTun : p.iif = .tun0) (hImds : p.dstIp = ⟨169, 254, 169, 254⟩) :
     evalChain forwardChainAST p = .drop :=
   forbidden_egress_dropped p hTun (by simp [hImds, Ipv4.isForbiddenEgress, forbiddenEgressCidrs, Ipv4.inCidr])
+
+theorem server_output_blocks_imds (p : Packet) (hImds : p.dstIp = ⟨169, 254, 169, 254⟩) :
+    evalOutputChain outputChainAST p = .drop := by
+  simp [outputChainAST, evalOutputChain, hImds, Ipv4.inCidr]
 
 theorem no_peer_hairpinning (p : Packet) (hIn : p.iif = .tun0) (hOut : p.oif = .tun0) :
     evalChain forwardChainAST p = .drop := by

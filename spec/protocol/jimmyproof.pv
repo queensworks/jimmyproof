@@ -1,0 +1,207 @@
+(*
+ * JimmyProof v2 Symbolic Protocol Model (ProVerif)
+ *
+ * Models the exact JimmyProof v2 handshake:
+ *   1. Outer TLS 1.3 over QUIC with ephemeral ML-KEM-1024 key exchange,
+ *      TLS13_AES_256_GCM_SHA384 AEAD, pinned client P-384 mTLS cert, and
+ *      boot-generated in-RAM server P-384 cert (zero server keys in cloud-init).
+ *   2. Inner channel-bound mutual authentication over RFC 5705 exporter `cb`:
+ *      - Server proves boot-generated (server_cert_sha512, server_mldsa87_pk) via
+ *        HMAC-SHA-512(enrollment_secret, v2 || cb || sha512(cert_s) || pk_mldsa_s || c_nonce || s_nonce)
+ *      - Server signs (v2 || role_srv || cb || c_nonce || s_nonce || peer || ip || mtu) with ML-DSA-87
+ *      - Client signs (v2 || role_cli || cb || c_nonce || s_nonce || peer || ip || mtu) with ML-DSA-87
+ *   3. Tunnel packets are sent/accepted ONLY after both signatures verify.
+ *   4. Phase 1 compromises ALL long-term secrets (client P-384, client ML-DSA-87,
+ *      enrollment_secret, and server boot-generated keys) to verify forward secrecy.
+ *)
+
+free c : channel.
+
+(* Types *)
+type kem_sk.
+type kem_pk.
+type kem_ct.
+type kem_ss.
+type p384_sk.
+type p384_pk.
+type mldsa_sk.
+type mldsa_pk.
+type sym_key.
+type mac_key.
+
+(* ML-KEM-1024 IND-CCA KEM abstraction *)
+fun kem_pk_of(kem_sk) : kem_pk.
+fun kem_encaps(kem_pk, bitstring) : kem_ct.
+fun kem_ss_of(kem_pk, bitstring) : kem_ss.
+reduc forall sk:kem_sk, r:bitstring;
+  kem_decaps(kem_encaps(kem_pk_of(sk), r), sk) = kem_ss_of(kem_pk_of(sk), r).
+
+(* P-384 ECDSA (outer TLS 1.3 mTLS) *)
+fun p384_pk_of(p384_sk) : p384_pk.
+fun p384_sign(bitstring, p384_sk) : bitstring.
+reduc forall m:bitstring, sk:p384_sk;
+  p384_verify(p384_sign(m, sk), m, p384_pk_of(sk)) = true.
+
+(* ML-DSA-87 (FIPS 204 inner post-quantum auth) *)
+fun mldsa_pk_of(mldsa_sk) : mldsa_pk.
+fun mldsa_sign(bitstring, mldsa_sk) : bitstring.
+reduc forall m:bitstring, sk:mldsa_sk;
+  mldsa_verify(mldsa_sign(m, sk), m, mldsa_pk_of(sk)) = true.
+
+(* SHA-512, HMAC-SHA-512, TLS 1.3 HKDF & Exporter, AES-256-GCM *)
+fun sha512(p384_pk) : bitstring.
+fun hmac_sha512(mac_key, bitstring) : bitstring.
+fun kdf_traffic(kem_ss, bitstring) : sym_key.
+fun kdf_exporter(kem_ss, bitstring) : bitstring.
+fun aead_enc(bitstring, sym_key) : bitstring.
+reduc forall m:bitstring, k:sym_key;
+  aead_dec(aead_enc(m, k), k) = m.
+
+(* Domain-separation constants matching rust/src/auth.rs & rust/src/crypto.rs *)
+const PROTO_V2 : bitstring.
+const ROLE_SERVER : bitstring.
+const ROLE_CLIENT : bitstring.
+const ENROLL_CTX : bitstring.
+const STATUS_OK : bitstring.
+const PEER_NAME : bitstring.
+const VPN_IP : bitstring.
+const TUN_MTU : bitstring.
+
+(* Secret tunnel payloads (must stay secret even after phase 1 long-term key compromise) *)
+free tunnel_payload_c : bitstring [private].
+free tunnel_payload_s : bitstring [private].
+
+(* Security events *)
+event ServerBegin(bitstring, mldsa_pk, bitstring, bitstring, bitstring).
+event ClientBegin(bitstring, mldsa_pk, bitstring, bitstring, bitstring).
+event ClientAuthServer(bitstring, mldsa_pk, bitstring, bitstring, bitstring).
+event ServerAuthClient(bitstring, mldsa_pk, bitstring, bitstring, bitstring).
+event ClientSendTunnelPkt(bitstring, mldsa_pk, bitstring, bitstring, bitstring).
+event ServerAcceptTunnelPkt(bitstring, mldsa_pk, bitstring, bitstring, bitstring).
+
+(* 1. Secrecy + Post-Quantum Forward Secrecy (holds across phase 1 key compromise) *)
+query attacker(tunnel_payload_c).
+query attacker(tunnel_payload_s).
+
+(* 2. Injective Mutual Authentication + Identity & Parameter Agreement *)
+query p:bitstring, pks:mldsa_pk, ip:bitstring, mtu:bitstring, cb:bitstring;
+  inj-event(ClientAuthServer(p, pks, ip, mtu, cb)) ==> inj-event(ServerBegin(p, pks, ip, mtu, cb)).
+
+query p:bitstring, pks:mldsa_pk, ip:bitstring, mtu:bitstring, cb:bitstring;
+  inj-event(ServerAuthClient(p, pks, ip, mtu, cb)) ==> inj-event(ClientBegin(p, pks, ip, mtu, cb)).
+
+(* 3. Pre-Authentication Tunnel Packet Gating *)
+query p:bitstring, pks:mldsa_pk, ip:bitstring, mtu:bitstring, cb:bitstring;
+  event(ServerAcceptTunnelPkt(p, pks, ip, mtu, cb)) ==> event(ServerAuthClient(p, pks, ip, mtu, cb)).
+
+query p:bitstring, pks:mldsa_pk, ip:bitstring, mtu:bitstring, cb:bitstring;
+  event(ClientSendTunnelPkt(p, pks, ip, mtu, cb)) ==> event(ClientAuthServer(p, pks, ip, mtu, cb)).
+
+(* 4. Reachability sanity check (ProVerif MUST report RESULT ... is false, proving non-vacuity) *)
+query p:bitstring, pks:mldsa_pk, ip:bitstring, mtu:bitstring, cb:bitstring;
+  event(ServerAcceptTunnelPkt(p, pks, ip, mtu, cb)).
+
+let Client(sk_p384_c:p384_sk, sk_mldsa_c:mldsa_sk, enroll_secret:mac_key) =
+  (* Outer TLS 1.3 over QUIC: fresh ephemeral ML-KEM-1024 keypair *)
+  new dk : kem_sk;
+  new c_tls_rand : bitstring;
+  let ek = kem_pk_of(dk) in
+  out(c, (ek, c_tls_rand));
+
+  in(c, (ct:kem_ct, s_tls_rand:bitstring, pk_p384_s:p384_pk, s_tls_sig:bitstring));
+  let tls_tr = (ek, c_tls_rand, ct, s_tls_rand, pk_p384_s) in
+  if p384_verify(s_tls_sig, tls_tr, pk_p384_s) = true then
+  let ss = kem_decaps(ct, dk) in
+  let k_tx = kdf_traffic(ss, tls_tr) in
+  let cb = kdf_exporter(ss, tls_tr) in
+
+  (* Client outer mTLS CertificateVerify *)
+  let pk_p384_c = p384_pk_of(sk_p384_c) in
+  let c_tls_sig = p384_sign((tls_tr, pk_p384_c), sk_p384_c) in
+  out(c, aead_enc((pk_p384_c, c_tls_sig), k_tx));
+
+  (* Inner v2 handshake: ClientHello *)
+  new c_nonce : bitstring;
+  out(c, aead_enc((PROTO_V2, PEER_NAME, c_nonce), k_tx));
+
+  (* Receive ServerAuth: boot-generated ML-DSA-87 pk + HMAC enrollment proof + ML-DSA-87 sig *)
+  in(c, srv_msg:bitstring);
+  let (=PROTO_V2, s_nonce:bitstring, ip:bitstring, mtu:bitstring, pk_mldsa_s:mldsa_pk, enroll_mac:bitstring, s_sig:bitstring) = aead_dec(srv_msg, k_tx) in
+  let expected_mac = hmac_sha512(enroll_secret, (ENROLL_CTX, PROTO_V2, cb, sha512(pk_p384_s), pk_mldsa_s, c_nonce, s_nonce)) in
+  if enroll_mac = expected_mac then
+  let srv_tr = (PROTO_V2, ROLE_SERVER, cb, c_nonce, s_nonce, PEER_NAME, ip, mtu) in
+  if mldsa_verify(s_sig, srv_tr, pk_mldsa_s) = true then
+  event ClientAuthServer(PEER_NAME, pk_mldsa_s, ip, mtu, cb);
+  event ClientBegin(PEER_NAME, pk_mldsa_s, ip, mtu, cb);
+
+  (* Send ClientAuth ML-DSA-87 signature *)
+  let cli_tr = (PROTO_V2, ROLE_CLIENT, cb, c_nonce, s_nonce, PEER_NAME, ip, mtu) in
+  let c_sig = mldsa_sign(cli_tr, sk_mldsa_c) in
+  out(c, aead_enc((PROTO_V2, c_sig), k_tx));
+
+  (* Wait for Server OK before sending tunnel data *)
+  in(c, ok_msg:bitstring);
+  let (=PROTO_V2, =STATUS_OK) = aead_dec(ok_msg, k_tx) in
+  event ClientSendTunnelPkt(PEER_NAME, pk_mldsa_s, ip, mtu, cb);
+  out(c, aead_enc(tunnel_payload_c, k_tx)).
+
+let Server(sk_p384_s:p384_sk, sk_mldsa_s:mldsa_sk, enroll_secret:mac_key, pk_p384_c:p384_pk, pk_mldsa_c:mldsa_pk) =
+  let pk_p384_s = p384_pk_of(sk_p384_s) in
+  let pk_mldsa_s = mldsa_pk_of(sk_mldsa_s) in
+
+  (* Outer TLS 1.3 over QUIC *)
+  in(c, (ek:kem_pk, c_tls_rand:bitstring));
+  new r_kem : bitstring;
+  new s_tls_rand : bitstring;
+  let ct = kem_encaps(ek, r_kem) in
+  let ss = kem_ss_of(ek, r_kem) in
+  let tls_tr = (ek, c_tls_rand, ct, s_tls_rand, pk_p384_s) in
+  let s_tls_sig = p384_sign(tls_tr, sk_p384_s) in
+  let k_tx = kdf_traffic(ss, tls_tr) in
+  let cb = kdf_exporter(ss, tls_tr) in
+  out(c, (ct, s_tls_rand, pk_p384_s, s_tls_sig));
+
+  (* Verify pinned client outer P-384 mTLS cert *)
+  in(c, cli_tls_msg:bitstring);
+  let (=pk_p384_c, c_tls_sig:bitstring) = aead_dec(cli_tls_msg, k_tx) in
+  if p384_verify(c_tls_sig, (tls_tr, pk_p384_c), pk_p384_c) = true then
+
+  (* Inner v2 handshake *)
+  in(c, cli_hello:bitstring);
+  let (=PROTO_V2, =PEER_NAME, c_nonce:bitstring) = aead_dec(cli_hello, k_tx) in
+  new s_nonce : bitstring;
+  let enroll_mac = hmac_sha512(enroll_secret, (ENROLL_CTX, PROTO_V2, cb, sha512(pk_p384_s), pk_mldsa_s, c_nonce, s_nonce)) in
+  let srv_tr = (PROTO_V2, ROLE_SERVER, cb, c_nonce, s_nonce, PEER_NAME, VPN_IP, TUN_MTU) in
+  let s_sig = mldsa_sign(srv_tr, sk_mldsa_s) in
+  event ServerBegin(PEER_NAME, pk_mldsa_s, VPN_IP, TUN_MTU, cb);
+  out(c, aead_enc((PROTO_V2, s_nonce, VPN_IP, TUN_MTU, pk_mldsa_s, enroll_mac, s_sig), k_tx));
+
+  (* Verify client ML-DSA-87 signature before accepting any tunnel packet *)
+  in(c, cli_auth:bitstring);
+  let (=PROTO_V2, c_sig:bitstring) = aead_dec(cli_auth, k_tx) in
+  let cli_tr = (PROTO_V2, ROLE_CLIENT, cb, c_nonce, s_nonce, PEER_NAME, VPN_IP, TUN_MTU) in
+  if mldsa_verify(c_sig, cli_tr, pk_mldsa_c) = true then
+  event ServerAuthClient(PEER_NAME, pk_mldsa_s, VPN_IP, TUN_MTU, cb);
+  out(c, aead_enc((PROTO_V2, STATUS_OK), k_tx));
+
+  (* Authenticated tunnel data phase *)
+  in(c, pkt_msg:bitstring);
+  let pkt = aead_dec(pkt_msg, k_tx) in
+  event ServerAcceptTunnelPkt(PEER_NAME, pk_mldsa_s, VPN_IP, TUN_MTU, cb);
+  out(c, aead_enc(tunnel_payload_s, k_tx)).
+
+process
+  (* Per-deployment client identity + one-time enrollment secret *)
+  new sk_p384_c : p384_sk;
+  new sk_mldsa_c : mldsa_sk;
+  new enroll_secret : mac_key;
+  (* Server boot-generated in-RAM keys (never in cloud-init) *)
+  new sk_p384_s : p384_sk;
+  new sk_mldsa_s : mldsa_sk;
+  let pk_p384_c = p384_pk_of(sk_p384_c) in
+  let pk_mldsa_c = mldsa_pk_of(sk_mldsa_c) in
+  out(c, (pk_p384_c, pk_mldsa_c));
+  ( (!Client(sk_p384_c, sk_mldsa_c, enroll_secret))
+  | (!Server(sk_p384_s, sk_mldsa_s, enroll_secret, pk_p384_c, pk_mldsa_c))
+  | (phase 1; out(c, (sk_p384_c, sk_mldsa_c, enroll_secret, sk_p384_s, sk_mldsa_s)))
+  )

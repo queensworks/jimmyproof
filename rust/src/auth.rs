@@ -7,14 +7,18 @@ use quinn::{Connection, RecvStream};
 use rand::RngCore;
 use rustls::pki_types::CertificateDer;
 
-use crate::crypto::{sha512_hex, verify_mldsa87_bound, Mldsa87Seed, ML_DSA_87_SIG_LEN};
+use crate::crypto::{
+    compute_enrollment_mac, sha512_bytes, verify_enrollment_mac,
+    verify_mldsa87_bound, verify_mldsa87_bound_bytes, Mldsa87Seed,
+    ENROLL_MAC_LEN, ML_DSA_87_PK_LEN, ML_DSA_87_SIG_LEN,
+};
 use crate::verified_core::{is_valid_mtu, is_valid_peer_ip};
 use crate::{ClientConfig, PeerConfig};
 
-pub const PROTO_VERSION: u8 = 1;
+pub const PROTO_VERSION: u8 = 2;
 pub const MAX_PEER_NAME_LEN: usize = 64;
 pub const CHANNEL_BINDING_LEN: usize = 64;
-const CHANNEL_BINDING_LABEL: &[u8] = b"EXPORTER-jimmyproof-mldsa87-v1";
+const CHANNEL_BINDING_LABEL: &[u8] = b"EXPORTER-jimmyproof-mldsa87-v2";
 
 #[derive(Debug, Clone)]
 pub struct SessionParams {
@@ -35,13 +39,18 @@ fn export_cb(conn: &Connection) -> Result<[u8; CHANNEL_BINDING_LEN]> {
     Ok(out)
 }
 
-fn peer_cert_sha512(conn: &Connection) -> Result<String> {
+fn peer_cert_sha512_bytes(conn: &Connection) -> Result<[u8; 64]> {
     let id = conn.peer_identity().ok_or_else(|| anyhow::anyhow!("missing TLS peer identity"))?;
     let certs = id.downcast_ref::<Vec<CertificateDer<'static>>>().ok_or_else(|| anyhow::anyhow!("bad peer identity"))?;
-    Ok(sha512_hex(certs.first().ok_or_else(|| anyhow::anyhow!("empty cert chain"))?.as_ref()))
+    Ok(sha512_bytes(certs.first().ok_or_else(|| anyhow::anyhow!("empty cert chain"))?.as_ref()))
+}
+
+fn peer_cert_sha512(conn: &Connection) -> Result<String> {
+    Ok(hex::encode(peer_cert_sha512_bytes(conn)?))
 }
 
 pub async fn client_authenticate(conn: &Connection, cfg: &ClientConfig, mldsa: &Mldsa87Seed) -> Result<SessionParams> {
+    let srv_cert_sha512 = peer_cert_sha512_bytes(conn)?;
     let cb = export_cb(conn)?;
     let (mut send, mut recv) = conn.open_bi().await?;
     let name = cfg.peer_name.as_bytes();
@@ -54,16 +63,19 @@ pub async fn client_authenticate(conn: &Connection, cfg: &ClientConfig, mldsa: &
     send.write_all(&c_nonce).await?;
 
     let hdr = read_arr::<39>(&mut recv).await?;
-    if hdr[0] != PROTO_VERSION { bail!("protocol version mismatch"); }
+    if hdr[0] != PROTO_VERSION { bail!("protocol version mismatch (client v{PROTO_VERSION}, server v{})", hdr[0]); }
     let s_nonce: [u8; 32] = hdr[1..33].try_into()?;
     let vpn_ip = Ipv4Addr::new(hdr[33], hdr[34], hdr[35], hdr[36]);
     let mtu = u16::from_be_bytes([hdr[37], hdr[38]]);
     // Enforce Lean-generated bounds on BOTH assigned VPN IP (10.66.0.2..=254) AND MTU (576..=1152)!
     if !is_valid_peer_ip(vpn_ip) { bail!("server proposed invalid VPN IP {vpn_ip}"); }
     if !is_valid_mtu(mtu) { bail!("server proposed invalid MTU {mtu}"); }
+    let srv_mldsa_pk = read_arr::<ML_DSA_87_PK_LEN>(&mut recv).await?;
+    let enroll_mac = read_arr::<ENROLL_MAC_LEN>(&mut recv).await?;
     let s_sig = read_arr::<ML_DSA_87_SIG_LEN>(&mut recv).await?;
 
-    verify_mldsa87_bound(true, &cfg.expected_server_mldsa87_pub_hex, &cb, &c_nonce, &s_nonce, &cfg.peer_name, vpn_ip, mtu, &s_sig)?;
+    verify_enrollment_mac(&cfg.enrollment_secret_hex, &cb, &srv_cert_sha512, &srv_mldsa_pk, &c_nonce, &s_nonce, &enroll_mac)?;
+    verify_mldsa87_bound_bytes(true, &srv_mldsa_pk, &cb, &c_nonce, &s_nonce, &cfg.peer_name, vpn_ip, mtu, &s_sig)?;
 
     let c_sig = mldsa.sign_bound(false, &cb, &c_nonce, &s_nonce, &cfg.peer_name, vpn_ip, mtu)?;
     send.write_all(&[PROTO_VERSION]).await?;
@@ -74,14 +86,17 @@ pub async fn client_authenticate(conn: &Connection, cfg: &ClientConfig, mldsa: &
     Ok(SessionParams { assigned_vpn_ip: vpn_ip, mtu })
 }
 
-pub async fn server_authenticate(conn: &Connection, peers: &[PeerConfig], mldsa: &Mldsa87Seed, mtu: u16) -> Result<PeerConfig> {
+pub async fn server_authenticate(
+    conn: &Connection, peers: &[PeerConfig], mldsa: &Mldsa87Seed,
+    srv_cert_sha512: &[u8; 64], enrollment_secret_hex: &str, mtu: u16,
+) -> Result<PeerConfig> {
     let outer_sha512 = peer_cert_sha512(conn)?;
     let cb = export_cb(conn)?;
     let (mut send, mut recv) = conn.accept_bi().await?;
 
     let hdr = read_arr::<2>(&mut recv).await?;
     if hdr[0] != PROTO_VERSION || hdr[1] == 0 || (hdr[1] as usize) > MAX_PEER_NAME_LEN {
-        bail!("malformed client hello");
+        bail!("malformed client hello or version mismatch");
     }
     let mut name_buf = vec![0u8; hdr[1] as usize];
     recv.read_exact(&mut name_buf).await?;
@@ -96,12 +111,16 @@ pub async fn server_authenticate(conn: &Connection, peers: &[PeerConfig], mldsa:
 
     let mut s_nonce = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut s_nonce);
+    let srv_mldsa_pk = mldsa.public_key_bytes()?;
+    let enroll_mac = compute_enrollment_mac(enrollment_secret_hex, &cb, srv_cert_sha512, &srv_mldsa_pk, &c_nonce, &s_nonce)?;
     let s_sig = mldsa.sign_bound(true, &cb, &c_nonce, &s_nonce, &peer.name, peer.vpn_ip, mtu)?;
 
     send.write_all(&[PROTO_VERSION]).await?;
     send.write_all(&s_nonce).await?;
     send.write_all(&peer.vpn_ip.octets()).await?;
     send.write_all(&mtu.to_be_bytes()).await?;
+    send.write_all(&srv_mldsa_pk).await?;
+    send.write_all(&enroll_mac).await?;
     send.write_all(&s_sig).await?;
 
     if read_arr::<1>(&mut recv).await?[0] != PROTO_VERSION { bail!("bad client auth version"); }

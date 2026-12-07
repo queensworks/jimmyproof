@@ -39,13 +39,21 @@ final class VPNViewModel: ObservableObject {
         releaseUrlInput = KeychainStore.load(for: .releaseUrl) ?? ""
         releaseSha512Input = KeychainStore.load(for: .releaseSha512) ?? ""
         showSetup = !isConfigured
-        if let raw = KeychainStore.load(for: .activeBoxJson) {
-            do { activeBox = try JSONDecoder().decode(DeployedBox.self, from: Data(raw.utf8)) }
-            catch { storageBlocked = true; errorMessage = "Corrupt saved box record; refusing new deployment: \(error.localizedDescription)" }
+        do {
+            if let raw = try KeychainStore.loadStrict(for: .activeBoxJson) {
+                activeBox = try JSONDecoder().decode(DeployedBox.self, from: Data(raw.utf8))
+            }
+        } catch {
+            storageBlocked = true
+            errorMessage = "Unreadable saved box record; refusing new deployment: \(error.localizedDescription)"
         }
-        if let raw = KeychainStore.load(for: .pendingBoxJson) {
-            do { pendingBox = try JSONDecoder().decode(PendingBox.self, from: Data(raw.utf8)) }
-            catch { storageBlocked = true; errorMessage = "Corrupt pending box record; refusing new deployment: \(error.localizedDescription)" }
+        do {
+            if let raw = try KeychainStore.loadStrict(for: .pendingBoxJson) {
+                pendingBox = try JSONDecoder().decode(PendingBox.self, from: Data(raw.utf8))
+            }
+        } catch {
+            storageBlocked = true
+            errorMessage = "Unreadable pending box record; refusing new deployment: \(error.localizedDescription)"
         }
         _ = NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.syncCurrentManagerStatus() }

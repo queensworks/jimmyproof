@@ -14,7 +14,7 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln "FATAL: renderRustCore failed (unsupported CIDR bit width or malformed template)"
       return 1
     | some _ =>
-      IO.println "OK: jimmyproofc built cleanly with 17 Lean 4 theorems (checked by lake build; zero sorry)."
+      IO.println "OK: jimmyproofc built cleanly with 18 Lean 4 theorems (checked by lake build; zero sorry)."
       return 0
   | ["emit-all", rootDir] =>
     let some rustCore := renderRustCore | do

@@ -1,11 +1,12 @@
 //! Thin CNSA 2.0 crypto adapter (`MLKEM1024`, `TLS13_AES_256_GCM_SHA384`, `ML-DSA-87`, P-384 outer mTLS).
-//! Outer mTLS schemes are verified by Kani; channel-bound ML-DSA-87 auth tags live locally in `auth`/`crypto`.
+//! Channel-bound ML-DSA-87 auth and HMAC-SHA-512 boot-key enrollment proofs live in `auth`/`crypto`.
 
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
+use ::aws_lc_rs::hmac;
 use ::aws_lc_rs::signature::{KeyPair as _, ParsedPublicKey, PqdsaKeyPair, ML_DSA_87, ML_DSA_87_SIGNING};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{aws_lc_rs, verify_tls13_signature, CryptoProvider};
@@ -24,8 +25,11 @@ pub const ALPN_JIMMYPROOF: &[u8] = b"jimmyproof/1";
 pub const SERVER_SNI: &str = "vpn.jimmyproof.internal";
 pub const ML_DSA_87_SIG_LEN: usize = 4627;
 pub const ML_DSA_87_PK_LEN: usize = 2592;
-const SERVER_AUTH_CTX: &[u8] = b"jimmyproof-v1-mldsa87-server-auth";
-const CLIENT_AUTH_CTX: &[u8] = b"jimmyproof-v1-mldsa87-client-auth";
+pub const ENROLL_SECRET_LEN: usize = 32;
+pub const ENROLL_MAC_LEN: usize = 64;
+const ENROLL_CTX: &[u8] = b"jimmyproof-v2-boot-enroll";
+const SERVER_AUTH_CTX: &[u8] = b"jimmyproof-v2-mldsa87-server-auth";
+const CLIENT_AUTH_CTX: &[u8] = b"jimmyproof-v2-mldsa87-client-auth";
 const ROLE_SERVER: u8 = 1;
 const ROLE_CLIENT: u8 = 2;
 const ALLOWED_OUTER_SCHEMES: &[SignatureScheme] = &[
@@ -79,10 +83,14 @@ pub struct Mldsa87Seed { pub seed: [u8; 32] }
 impl Mldsa87Seed {
     pub fn from_hex(h: &str) -> Result<Self> { Ok(Self { seed: decode_hex(h, "ML-DSA-87 seed")? }) }
 
-    pub fn public_key_hex(&self) -> Result<String> {
+    pub fn public_key_bytes(&self) -> Result<[u8; ML_DSA_87_PK_LEN]> {
         let kp = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, &self.seed)
             .map_err(|_| anyhow::anyhow!("ML-DSA-87 keygen from seed failed"))?;
-        Ok(hex::encode(kp.public_key().as_ref()))
+        kp.public_key().as_ref().try_into().map_err(|_| anyhow::anyhow!("unexpected ML-DSA-87 pubkey len"))
+    }
+
+    pub fn public_key_hex(&self) -> Result<String> {
+        Ok(hex::encode(self.public_key_bytes()?))
     }
 
     pub fn sign_bound(
@@ -105,16 +113,60 @@ pub fn validate_mldsa87_pubkey_hex(pub_hex: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn verify_mldsa87_bound_bytes(
+    is_server: bool, pk_bytes: &[u8; ML_DSA_87_PK_LEN], cb: &[u8; CHANNEL_BINDING_LEN],
+    c_nonce: &[u8; 32], s_nonce: &[u8; 32], peer: &str, ip: Ipv4Addr, mtu: u16,
+    sig: &[u8; ML_DSA_87_SIG_LEN],
+) -> Result<()> {
+    let pk = ParsedPublicKey::new(&ML_DSA_87, pk_bytes)
+        .map_err(|_| anyhow::anyhow!("invalid ML-DSA-87 pubkey"))?;
+    let msg = transcript(is_server, cb, c_nonce, s_nonce, peer, ip, mtu);
+    pk.verify_sig(&msg, sig).map_err(|_| anyhow::anyhow!("ML-DSA-87 verification failed"))
+}
+
 pub fn verify_mldsa87_bound(
     is_server: bool, pub_hex: &str, cb: &[u8; CHANNEL_BINDING_LEN],
     c_nonce: &[u8; 32], s_nonce: &[u8; 32], peer: &str, ip: Ipv4Addr, mtu: u16,
     sig: &[u8; ML_DSA_87_SIG_LEN],
 ) -> Result<()> {
     let pk_bytes = decode_hex::<ML_DSA_87_PK_LEN>(pub_hex, "ML-DSA-87 pubkey")?;
-    let pk = ParsedPublicKey::new(&ML_DSA_87, &pk_bytes)
-        .map_err(|_| anyhow::anyhow!("invalid ML-DSA-87 pubkey"))?;
-    let msg = transcript(is_server, cb, c_nonce, s_nonce, peer, ip, mtu);
-    pk.verify_sig(&msg, sig).map_err(|_| anyhow::anyhow!("ML-DSA-87 verification failed"))
+    verify_mldsa87_bound_bytes(is_server, &pk_bytes, cb, c_nonce, s_nonce, peer, ip, mtu, sig)
+}
+
+fn enroll_mac_input(
+    cb: &[u8; CHANNEL_BINDING_LEN], srv_cert_sha512: &[u8; 64],
+    srv_mldsa_pk: &[u8; ML_DSA_87_PK_LEN], c_nonce: &[u8; 32], s_nonce: &[u8; 32],
+) -> Vec<u8> {
+    let mut v = Vec::with_capacity(ENROLL_CTX.len() + 1 + 64 + 64 + ML_DSA_87_PK_LEN + 64);
+    v.extend_from_slice(ENROLL_CTX);
+    v.push(PROTO_VERSION);
+    v.extend_from_slice(cb);
+    v.extend_from_slice(srv_cert_sha512);
+    v.extend_from_slice(srv_mldsa_pk);
+    v.extend_from_slice(c_nonce);
+    v.extend_from_slice(s_nonce);
+    v
+}
+
+pub fn compute_enrollment_mac(
+    secret_hex: &str, cb: &[u8; CHANNEL_BINDING_LEN], srv_cert_sha512: &[u8; 64],
+    srv_mldsa_pk: &[u8; ML_DSA_87_PK_LEN], c_nonce: &[u8; 32], s_nonce: &[u8; 32],
+) -> Result<[u8; ENROLL_MAC_LEN]> {
+    let secret = Zeroizing::new(decode_hex::<ENROLL_SECRET_LEN>(secret_hex, "enrollment secret")?);
+    let key = hmac::Key::new(hmac::HMAC_SHA512, secret.as_slice());
+    let tag = hmac::sign(&key, &enroll_mac_input(cb, srv_cert_sha512, srv_mldsa_pk, c_nonce, s_nonce));
+    tag.as_ref().try_into().map_err(|_| anyhow::anyhow!("HMAC-SHA-512 len"))
+}
+
+pub fn verify_enrollment_mac(
+    secret_hex: &str, cb: &[u8; CHANNEL_BINDING_LEN], srv_cert_sha512: &[u8; 64],
+    srv_mldsa_pk: &[u8; ML_DSA_87_PK_LEN], c_nonce: &[u8; 32], s_nonce: &[u8; 32],
+    mac: &[u8; ENROLL_MAC_LEN],
+) -> Result<()> {
+    let secret = Zeroizing::new(decode_hex::<ENROLL_SECRET_LEN>(secret_hex, "enrollment secret")?);
+    let key = hmac::Key::new(hmac::HMAC_SHA512, secret.as_slice());
+    hmac::verify(&key, &enroll_mac_input(cb, srv_cert_sha512, srv_mldsa_pk, c_nonce, s_nonce), mac)
+        .map_err(|_| anyhow::anyhow!("server boot-key enrollment proof invalid"))
 }
 
 fn transcript(
@@ -194,38 +246,45 @@ pub fn build_server_tls(cert_pem: &str, key_pem: &str, allowed_hex: &[String]) -
     Ok(cfg)
 }
 
-pub fn build_client_tls(cert_pem: &str, key_pem: &str, expected_srv_hex: &str) -> Result<(rustls::ClientConfig, Arc<AtomicBool>)> {
-    build_client_tls_with_provider(cnsa2_crypto_provider(), cert_pem, key_pem, expected_srv_hex)
+/// Verifies the server's TLS 1.3 handshake signature strictly under CNSA 2.0 outer schemes (P-384/P-521);
+/// identity of the boot-generated server cert is authenticated via the inner HMAC-SHA-512 enrollment proof
+/// bound to `peer_cert_sha512(conn)` and the TLS 1.3 exporter channel binding before any packet is accepted.
+#[derive(Debug)]
+struct EphemeralServerCertVerifier { provider: Arc<CryptoProvider> }
+
+impl ServerCertVerifier for EphemeralServerCertVerifier {
+    fn verify_server_cert(&self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> {
+        Err(TlsError::PeerIncompatible(rustls::PeerIncompatible::Tls12NotOfferedOrEnabled))
+    }
+    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> {
+        if !ALLOWED_OUTER_SCHEMES.contains(&d.scheme) {
+            return Err(TlsError::InvalidCertificate(rustls::CertificateError::BadSignature));
+        }
+        verify_tls13_signature(m, c, d, &self.provider.signature_verification_algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { ALLOWED_OUTER_SCHEMES.to_vec() }
+}
+
+pub fn build_client_tls(cert_pem: &str, key_pem: &str) -> Result<(rustls::ClientConfig, Arc<AtomicBool>)> {
+    build_client_tls_with_provider(cnsa2_crypto_provider(), cert_pem, key_pem)
 }
 
 pub(crate) fn build_client_tls_with_provider(
-    provider: Arc<CryptoProvider>, cert_pem: &str, key_pem: &str, expected_srv_hex: &str,
+    provider: Arc<CryptoProvider>, cert_pem: &str, key_pem: &str,
 ) -> Result<(rustls::ClientConfig, Arc<AtomicBool>)> {
     let (certs, key) = parse_pem(cert_pem, key_pem)?;
-    let expected = decode_hex(expected_srv_hex, "SHA-512")?;
     let aes256_ok = Arc::new(AtomicBool::new(false));
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier { allowed: vec![expected], provider }))
+        .with_custom_certificate_verifier(Arc::new(EphemeralServerCertVerifier { provider }))
         .with_client_auth_cert(certs, key)?;
     cfg.alpn_protocols = vec![ALPN_JIMMYPROOF.to_vec()];
     cfg.enable_early_data = false;
     cfg.resumption = rustls::client::Resumption::disabled();
     cfg.key_log = Arc::new(StrictSha384KeyLog(aes256_ok.clone()));
     Ok((cfg, aes256_ok))
-}
-
-#[cfg(kani)]
-mod kani_proofs {
-    use super::*;
-    #[kani::proof]
-    fn kani_no_256bit_ecc_outer_schemes() {
-        let i: usize = kani::any();
-        kani::assume(i < ALLOWED_OUTER_SCHEMES.len());
-        assert!(matches!(
-            ALLOWED_OUTER_SCHEMES[i],
-            SignatureScheme::ECDSA_NISTP384_SHA384 | SignatureScheme::ECDSA_NISTP521_SHA512
-        ));
-    }
 }

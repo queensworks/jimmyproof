@@ -37,9 +37,28 @@ jobs:
           .lake/build/bin/jimmyproofc emit-server \
             https://github.com/queensworks/jimmyproof/releases/download/v0.2.0/jimmyproof-server \
             $(printf '0%.0s' {1..128}) /tmp/dummy-server.json /tmp/jp-srv
-          sudo apt-get update -qq && sudo apt-get install -y -qq nftables cloud-init
+          sudo apt-get update -qq && sudo apt-get install -y -qq nftables cloud-init proverif
           sudo nft -c -f /tmp/jp-srv/nftables.conf
           cloud-init schema --config-file /tmp/jp-srv/cloud-init.yaml
+          # Negative test: structured nft -j gate must reject permissive policy
+          python3 -c '
+          import json
+          def check(doc):
+            ch={x["chain"]["name"]:x["chain"].get("policy") for x in doc["nftables"] if "chain" in x}
+            return ch.get("input")=="drop" and ch.get("forward")=="drop"
+          assert check({"nftables":[{"chain":{"name":"input","policy":"drop"}},{"chain":{"name":"forward","policy":"drop"}}]})
+          assert not check({"nftables":[{"chain":{"name":"input","policy":"accept"}},{"chain":{"name":"forward","policy":"drop"}}]})
+          assert not check({"nftables":[]})
+          '
+          # Run ProVerif formal protocol verification (6 security properties + 1 non-vacuity reachability check)
+          proverif protocol/jimmyproof.pv | tee /tmp/proverif.out
+          grep -q "RESULT not attacker(tunnel_payload_c\[\]) is true\." /tmp/proverif.out
+          grep -q "RESULT not attacker(tunnel_payload_s\[\]) is true\." /tmp/proverif.out
+          grep -q "RESULT inj-event(ClientAuthServer(.*)) ==> inj-event(ServerBegin(.*)) is true\." /tmp/proverif.out
+          grep -q "RESULT inj-event(ServerAuthClient(.*)) ==> inj-event(ClientBegin(.*)) is true\." /tmp/proverif.out
+          grep -q "RESULT event(ServerAcceptTunnelPkt(.*)) ==> event(ServerAuthClient(.*)) is true\." /tmp/proverif.out
+          grep -q "RESULT event(ClientSendTunnelPkt(.*)) ==> event(ClientAuthServer(.*)) is true\." /tmp/proverif.out
+          grep -q "RESULT not event(ServerAcceptTunnelPkt(.*)) is false\." /tmp/proverif.out
 
   verify-rust-and-kani:
     name: Supply-Chain Audit, Rust Tests, Kani MIR & Static Musl Build
@@ -93,7 +112,7 @@ jobs:
       - name: Build JimmyProofCore, JimmyProofApp & XCFramework
         working-directory: macos
         run: |
-          swift build
+          swift build -Xswiftc -swift-version -Xswiftc 6
           ./build-xcframework.sh
       - name: Verify XcodeGen (v2.49.0) by SHA-512 and link JimmyProofApp + TunnelExtension
         working-directory: macos

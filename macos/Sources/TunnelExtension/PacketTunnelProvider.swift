@@ -128,8 +128,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    fileprivate func isActiveGeneration(_ generation: UInt64) -> Bool {
-        lock.withLock { state == .running && startGeneration == generation }
+    fileprivate func writeDownstreamIfActive(generation: UInt64, data: UnsafePointer<UInt8>, len: Int) {
+        let active: Bool = lock.withLock {
+            guard state == .running, startGeneration == generation else { return false }
+            sendGroup.enter()
+            return true
+        }
+        guard active else { return }
+        defer { sendGroup.leave() }
+        autoreleasepool { _ = packetFlow.writePackets([Data(bytes: data, count: len)], withProtocols: [NSNumber(value: AF_INET)]) }
     }
 
     fileprivate func notifyDisconnected(generation: UInt64) {
@@ -193,8 +200,7 @@ private final class TunnelCallbackCtx {
 private func downstreamPacketCallback(ctx: UnsafeMutableRawPointer?, data: UnsafePointer<UInt8>?, len: Int) {
     guard let ctx, let data, len > 0 else { return }
     let box = Unmanaged<TunnelCallbackCtx>.fromOpaque(ctx).takeUnretainedValue()
-    guard box.provider.isActiveGeneration(box.generation) else { return }
-    autoreleasepool { _ = box.provider.packetFlow.writePackets([Data(bytes: data, count: len)], withProtocols: [NSNumber(value: AF_INET)]) }
+    box.provider.writeDownstreamIfActive(generation: box.generation, data: data, len: len)
 }
 
 private func disconnectedCallback(ctx: UnsafeMutableRawPointer?) {
