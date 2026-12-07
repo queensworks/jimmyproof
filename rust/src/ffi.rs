@@ -65,17 +65,28 @@ pub unsafe extern "C" fn jp_tunnel_start(
     config_json_utf8: *const c_char, on_downstream_packet: PacketCallback,
     on_disconnected: EventCallback, on_release_ctx: EventCallback,
     user_ctx: *mut c_void, out_ipv4_4bytes: *mut u8, out_mtu: *mut u16,
+    out_err_utf8: *mut *mut c_char,
 ) -> *mut JpTunnelHandle {
-    let Some(rel) = on_release_ctx else { return std::ptr::null_mut(); };
+    if !out_err_utf8.is_null() { *out_err_utf8 = std::ptr::null_mut(); }
+    let write_err = |msg: &str| {
+        if !out_err_utf8.is_null() {
+            if let Ok(c) = CString::new(msg.replace('\0', " ")) {
+                *out_err_utf8 = c.into_raw();
+            }
+        }
+    };
+    let Some(rel) = on_release_ctx else { write_err("missing release callback"); return std::ptr::null_mut(); };
     let guard = CtxGuard { ptr: user_ctx, release: rel };
-    catch_unwind(AssertUnwindSafe(move || {
+    match catch_unwind(AssertUnwindSafe(move || {
         let (Some(on_pkt), Some(on_disc)) = (on_downstream_packet, on_disconnected) else {
-            return std::ptr::null_mut();
+            bail!("missing packet/disconnect callback");
         };
         start_inner(config_json_utf8, on_pkt, on_disc, guard, out_ipv4_4bytes, out_mtu)
-            .unwrap_or(std::ptr::null_mut())
-    }))
-    .unwrap_or(std::ptr::null_mut())
+    })) {
+        Ok(Ok(handle)) => handle,
+        Ok(Err(e)) => { write_err(&format!("{e:#}")); std::ptr::null_mut() }
+        Err(_) => { write_err("panic in jp_tunnel_start"); std::ptr::null_mut() }
+    }
 }
 
 #[no_mangle]

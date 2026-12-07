@@ -19,7 +19,8 @@ JpTunnelHandle *jp_tunnel_start(
     JpEventCallback on_release_ctx,
     void *user_ctx,
     uint8_t *out_ipv4_4bytes,
-    uint16_t *out_mtu
+    uint16_t *out_mtu,
+    char **out_err_utf8
 );
 int32_t jp_tunnel_send_packet(JpTunnelHandle *handle, const uint8_t *data, size_t len);
 void jp_tunnel_stop(JpTunnelHandle *handle);

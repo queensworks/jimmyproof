@@ -48,9 +48,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard let self else { completionHandler(NSError(domain: "com.jimmyproof.vpn", code: 5)); return }
                 var ipBytes = [UInt8](repeating: 0, count: 4)
                 var mtu: UInt16 = VerifiedPolicy.maxMtu
+                var outErr: UnsafeMutablePointer<CChar>?
                 let retainedCtx = Unmanaged.passRetained(TunnelCallbackCtx(provider: self, generation: gen)).toOpaque()
                 let handle = configJson.withCString { cStr in
-                    jp_tunnel_start(cStr, downstreamPacketCallback, disconnectedCallback, releaseCtxCallback, retainedCtx, &ipBytes, &mtu)
+                    jp_tunnel_start(cStr, downstreamPacketCallback, disconnectedCallback, releaseCtxCallback, retainedCtx, &ipBytes, &mtu, &outErr)
+                }
+                let errDetail: String? = outErr.map { ptr in
+                    defer { jp_free_string(ptr) }
+                    return String(cString: ptr)
                 }
                 let resolvedIp = ipBytes
                 let resolvedMtu = mtu
@@ -58,7 +63,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     guard let self else { if let handle { jp_tunnel_stop(handle) }; completionHandler(NSError(domain: "com.jimmyproof.vpn", code: 5)); return }
                     guard let handle else {
                         self.lock.withLock { if self.state == .starting && self.startGeneration == gen { self.state = .idle } }
-                        completionHandler(self.err(2, "MLKEM1024 / ML-DSA-87 handshake failed"))
+                        let msg = errDetail.map { "Handshake failed: \($0)" } ?? "MLKEM1024 / ML-DSA-87 handshake failed"
+                        self.log.error("\(msg, privacy: .public)")
+                        completionHandler(self.err(2, msg))
                         return
                     }
 

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import NetworkExtension
+import OSLog
 import SwiftUI
 import JimmyProofCore
 #if canImport(JimmyProofTunnel)
@@ -23,7 +24,9 @@ final class VPNViewModel: ObservableObject {
     @Published var errorMessage: String?
 
     let regions = ["nyc3", "sfo3", "ams3", "fra1", "lon1", "sgp1"]
+    private let log = Logger(subsystem: "com.jimmyproof.vpn.app", category: "app")
     private var vpnManager: NETunnelProviderManager?
+    private var isBootRetrying = false
 
     var isConfigured: Bool {
         !doApiTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
@@ -47,6 +50,7 @@ final class VPNViewModel: ObservableObject {
         _ = NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.syncCurrentManagerStatus() }
         }
+        log.info("JimmyProofApp init: configured=\(self.isConfigured) activeBox=\(self.activeBox?.dropletId ?? 0) pendingBox=\(self.pendingBox != nil)")
         Task { @MainActor in await self.loadManagerOnce() }
     }
 
@@ -65,6 +69,7 @@ final class VPNViewModel: ObservableObject {
     }
 
     private func syncStatus(_ status: NEVPNStatus, conn: NEVPNConnection) {
+        log.info("VPN status changed: \(status.rawValue) (bootRetrying=\(self.isBootRetrying))")
         switch status {
         case .connected:
             isConnected = true
@@ -78,9 +83,16 @@ final class VPNViewModel: ObservableObject {
             statusText = "Disconnecting…"
         default:
             isConnected = false
-            statusText = activeBox == nil ? "Unbolted · No Box" : "Box Warm · Disconnected"
-            conn.fetchLastDisconnectError { [weak self] err in
-                if let err { Task { @MainActor in self?.errorMessage = err.localizedDescription } }
+            if !isBootRetrying {
+                statusText = activeBox == nil ? "Unbolted · No Box" : "Box Warm · Disconnected"
+                conn.fetchLastDisconnectError { [weak self] err in
+                    if let err {
+                        Task { @MainActor in
+                            self?.log.error("Tunnel disconnect error: \(err.localizedDescription, privacy: .public)")
+                            if self?.isBootRetrying == false { self?.errorMessage = err.localizedDescription }
+                        }
+                    }
+                }
             }
         }
     }
@@ -152,14 +164,18 @@ final class VPNViewModel: ObservableObject {
                 }
 
                 statusText = "1/3 · Minting fresh ephemeral lock & booting \(selectedRegion)…"
+                log.info("connectOrSpinUp: minting ephemeral identity for region \(self.selectedRegion, privacy: .public)")
                 let (clientJson, cloudInit) = try mintEphemeralDeployment(url: url, sha512: sha)
                 try KeychainStore.save(clientJson, for: .clientProfileJson)
 
+                let spinStart = Date()
                 box = try await DigitalOceanAPI(token: token).spinUpSealedBox(region: selectedRegion, cloudInitYaml: cloudInit) { [weak self] pending in
                     let data = try JSONEncoder().encode(pending)
                     try KeychainStore.save(String(decoding: data, as: UTF8.self), for: .pendingBoxJson)
                     self?.pendingBox = pending
                 }
+                let spinSec = Int(Date().timeIntervalSince(spinStart))
+                log.info("connectOrSpinUp: Droplet \(box.dropletId) active at \(box.publicIpv4, privacy: .public) (fw=\(box.firewallId, privacy: .public)) in \(spinSec)s")
                 let boxData = try JSONEncoder().encode(box)
                 try KeychainStore.save(String(decoding: boxData, as: UTF8.self), for: .activeBoxJson)
                 activeBox = box; freshlyCreated = true
@@ -168,11 +184,34 @@ final class VPNViewModel: ObservableObject {
             }
             if freshlyCreated {
                 statusText = "2/3 · Verifying SHA-512 & loading nftables on \(box.publicIpv4)…"
-                try await Task.sleep(nanoseconds: 25_000_000_000)
+                try await Task.sleep(nanoseconds: 20_000_000_000)
+                isBootRetrying = true
+                defer { isBootRetrying = false }
+                let maxAttempts = 6
+                for attempt in 1...maxAttempts {
+                    errorMessage = nil
+                    statusText = "3/3 · MLKEM1024 + ML-DSA-87 handshake (\(attempt)/\(maxAttempts))…"
+                    log.info("Cold-boot handshake attempt \(attempt)/\(maxAttempts) to \(box.publicIpv4, privacy: .public)")
+                    try await startTunnel(box)
+                    let outcome = await waitForTunnelOutcome(timeoutSeconds: 13)
+                    log.info("Cold-boot handshake attempt \(attempt)/\(maxAttempts) outcome=\(outcome.rawValue)")
+                    if outcome == .connected { break }
+                    let lastErr = await fetchLastDisconnectError()
+                    if let lastErr { log.warning("Attempt \(attempt)/\(maxAttempts) disconnect error: \(lastErr, privacy: .public)") }
+                    if attempt == maxAttempts || (lastErr != nil && !(lastErr!.contains("deadline has elapsed"))) {
+                        errorMessage = lastErr ?? "MLKEM1024 / ML-DSA-87 handshake failed"
+                        statusText = "Box Warm · Disconnected"
+                        break
+                    }
+                    try await Task.sleep(nanoseconds: 3_000_000_000)
+                }
+            } else {
+                statusText = "3/3 · MLKEM1024 + ML-DSA-87 handshake…"
+                log.info("Reconnecting to warm box \(box.dropletId) at \(box.publicIpv4, privacy: .public)")
+                try await startTunnel(box)
             }
-            statusText = "3/3 · MLKEM1024 + ML-DSA-87 handshake…"
-            try await startTunnel(box)
         } catch {
+            log.error("connectOrSpinUp failed: \(error.localizedDescription, privacy: .public)")
             errorMessage = error.localizedDescription
             statusText = activeBox == nil ? "Unbolted · No Box" : "Box Warm · Disconnected"
         }
@@ -186,7 +225,8 @@ final class VPNViewModel: ObservableObject {
     }
 
     func disconnectAndDestroy() async {
-        isBusy = true; statusText = "Revoking identity & burning box…"
+        isBusy = true; errorMessage = nil; statusText = "Revoking identity & burning box…"
+        log.info("disconnectAndDestroy: starting burn (activeBox=\(self.activeBox?.dropletId ?? 0), pendingBox=\(self.pendingBox != nil))")
         do {
             // 1. Revoke local identity & disable VPN manager FIRST so the old profile can never reconnect (JP-16)
             try KeychainStore.delete(for: .clientProfileJson)
@@ -221,8 +261,10 @@ final class VPNViewModel: ObservableObject {
                 try KeychainStore.delete(for: .pendingBoxJson)
                 pendingBox = nil
             }
+            log.info("disconnectAndDestroy: completed cleanly")
             statusText = "Box burned · Identity revoked"
         } catch {
+            log.error("disconnectAndDestroy failed: \(error.localizedDescription, privacy: .public)")
             errorMessage = "Burn incomplete: \(error.localizedDescription)"
         }
         isBusy = false
@@ -243,6 +285,25 @@ final class VPNViewModel: ObservableObject {
         try await mgr.loadFromPreferences()
         vpnManager = mgr
         try mgr.connection.startVPNTunnel()
+    }
+
+    private func waitForTunnelOutcome(timeoutSeconds: Int) async -> NEVPNStatus {
+        var sawConnecting = false
+        for tick in 0..<(timeoutSeconds * 2) {
+            let st = vpnManager?.connection.status ?? .disconnected
+            if st == .connected { return .connected }
+            if st == .connecting || st == .reasserting { sawConnecting = true }
+            if (st == .disconnected || st == .invalid) && (sawConnecting || tick >= 4) { return st }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        return vpnManager?.connection.status ?? .disconnected
+    }
+
+    private func fetchLastDisconnectError() async -> String? {
+        guard let conn = vpnManager?.connection else { return nil }
+        return await withCheckedContinuation { cont in
+            conn.fetchLastDisconnectError { err in cont.resume(returning: err?.localizedDescription) }
+        }
     }
 }
 
@@ -288,7 +349,11 @@ struct JimmyProofApp: App {
                     }.disabled(vm.isBusy)
                 }
 
-                if let err = vm.errorMessage { Text(err).font(.caption2).foregroundStyle(.red) }
+                if let err = vm.errorMessage {
+                    Text(err).font(.caption2).foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
 
                 if vm.showSetup {
                     Divider()

@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 public struct PendingBox: Codable, Sendable {
     public let boxTag: String
@@ -44,6 +45,7 @@ public struct DigitalOceanAPI: Sendable {
     private let token: String
     private let session = URLSession(configuration: .ephemeral)
     private let baseURL = URL(string: "https://api.digitalocean.com/v2")!
+    private static let log = Logger(subsystem: "com.jimmyproof.vpn.app", category: "do-api")
 
     public init(token: String) { self.token = token }
 
@@ -75,6 +77,9 @@ public struct DigitalOceanAPI: Sendable {
         let deployId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let boxTag = "jp-\(deployId)"
         let dropletName = "jimmyproof-\(region)-\(deployId.prefix(12))"
+
+        // 0. Create unique per-deployment tag first (DO /v2/firewalls requires pre-existing tags)
+        _ = try await requestData("POST", "/tags", body: ["name": boxTag])
 
         // 1. Create Cloud Firewall FIRST (UDP/443 only, zero TCP, ICMP omits `ports`)
         let fwBody: [String: Any] = [
@@ -138,7 +143,11 @@ public struct DigitalOceanAPI: Sendable {
             }
             _ = try await requestData("DELETE", "/droplets/\(d.id)", allow404: true)
         }
-        let remaining = try await listDroplets(tag: pending.boxTag)
+        var remaining = try await listDroplets(tag: pending.boxTag)
+        for _ in 0..<10 where !remaining.isEmpty {
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+            remaining = try await listDroplets(tag: pending.boxTag)
+        }
         guard remaining.isEmpty else {
             throw NSError(domain: "DigitalOceanAPI", code: 409,
                           userInfo: [NSLocalizedDescriptionKey: "Droplet still present for tag \(pending.boxTag); retaining firewall"])
@@ -150,7 +159,12 @@ public struct DigitalOceanAPI: Sendable {
     public func destroyBox(_ box: DeployedBox) async throws {
         try await verifyAccount(expectedUser: box.accountUuid, expectedTeam: box.teamUuid)
         _ = try await requestData("DELETE", "/droplets/\(box.dropletId)", allow404: true)
-        let (_, checkStatus) = try await requestRaw("GET", "/droplets/\(box.dropletId)", allow404: true)
+        var checkStatus = 0
+        for _ in 0..<10 {
+            (_, checkStatus) = try await requestRaw("GET", "/droplets/\(box.dropletId)", allow404: true)
+            if checkStatus == 404 { break }
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+        }
         guard checkStatus == 404 else {
             throw NSError(domain: "DigitalOceanAPI", code: 409,
                           userInfo: [NSLocalizedDescriptionKey: "Droplet \(box.dropletId) still exists (HTTP \(checkStatus)); retaining firewall"])
@@ -194,13 +208,17 @@ public struct DigitalOceanAPI: Sendable {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let body { req.httpBody = try JSONSerialization.data(withJSONObject: body) }
+        let start = Date()
         let (data, resp) = try await session.data(for: req)
+        let ms = Int(Date().timeIntervalSince(start) * 1000)
         guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         guard (200..<300).contains(http.statusCode) || (allow404 && http.statusCode == 404) else {
             let detail = String(data: data.prefix(200), encoding: .utf8) ?? ""
+            Self.log.error("DO \(method, privacy: .public) \(path, privacy: .public) -> HTTP \(http.statusCode) (\(ms)ms): \(detail, privacy: .public)")
             throw NSError(domain: "DigitalOceanAPI", code: http.statusCode,
                           userInfo: [NSLocalizedDescriptionKey: "DO API \(http.statusCode): \(detail)"])
         }
+        Self.log.info("DO \(method, privacy: .public) \(path, privacy: .public) -> HTTP \(http.statusCode) (\(ms)ms)")
         return (data, http.statusCode)
     }
 }
