@@ -24,6 +24,8 @@ const CHANNEL_BINDING_LABEL: &[u8] = b"EXPORTER-jimmyproof-mldsa87-v2";
 pub struct SessionParams {
     pub assigned_vpn_ip: Ipv4Addr,
     pub mtu: u16,
+    pub server_cert_sha512_hex: String,
+    pub server_mldsa87_pub_hex: String,
 }
 
 async fn read_arr<const N: usize>(recv: &mut RecvStream) -> Result<[u8; N]> {
@@ -43,10 +45,6 @@ fn peer_cert_sha512_bytes(conn: &Connection) -> Result<[u8; 64]> {
     let id = conn.peer_identity().ok_or_else(|| anyhow::anyhow!("missing TLS peer identity"))?;
     let certs = id.downcast_ref::<Vec<CertificateDer<'static>>>().ok_or_else(|| anyhow::anyhow!("bad peer identity"))?;
     Ok(sha512_bytes(certs.first().ok_or_else(|| anyhow::anyhow!("empty cert chain"))?.as_ref()))
-}
-
-fn peer_cert_sha512(conn: &Connection) -> Result<String> {
-    Ok(hex::encode(peer_cert_sha512_bytes(conn)?))
 }
 
 pub async fn client_authenticate(conn: &Connection, cfg: &ClientConfig, mldsa: &Mldsa87Seed) -> Result<SessionParams> {
@@ -74,6 +72,17 @@ pub async fn client_authenticate(conn: &Connection, cfg: &ClientConfig, mldsa: &
     let enroll_mac = read_arr::<ENROLL_MAC_LEN>(&mut recv).await?;
     let s_sig = read_arr::<ML_DSA_87_SIG_LEN>(&mut recv).await?;
 
+    let srv_cert_hex = hex::encode(srv_cert_sha512);
+    let srv_mldsa_hex = hex::encode(srv_mldsa_pk);
+    // JP-26: If already enrolled, strictly require continuity with the pinned boot-generated server keys!
+    if let (Some(pin_cert), Some(pin_pk)) = (&cfg.pinned_server_cert_sha512_hex, &cfg.pinned_server_mldsa87_pub_hex) {
+        if !srv_cert_hex.eq_ignore_ascii_case(pin_cert) || !srv_mldsa_hex.eq_ignore_ascii_case(pin_pk) {
+            bail!("server key continuity violation: presented boot keys do not match pinned deployment server");
+        }
+    } else if cfg.pinned_server_cert_sha512_hex.is_some() || cfg.pinned_server_mldsa87_pub_hex.is_some() {
+        bail!("incomplete server key pin state");
+    }
+
     verify_enrollment_mac(&cfg.enrollment_secret_hex, &cb, &srv_cert_sha512, &srv_mldsa_pk, &c_nonce, &s_nonce, &enroll_mac)?;
     verify_mldsa87_bound_bytes(true, &srv_mldsa_pk, &cb, &c_nonce, &s_nonce, &cfg.peer_name, vpn_ip, mtu, &s_sig)?;
 
@@ -83,14 +92,19 @@ pub async fn client_authenticate(conn: &Connection, cfg: &ClientConfig, mldsa: &
 
     if read_arr::<2>(&mut recv).await? != [PROTO_VERSION, 1] { bail!("server rejected ML-DSA-87 auth"); }
     let _ = send.finish();
-    Ok(SessionParams { assigned_vpn_ip: vpn_ip, mtu })
+    Ok(SessionParams {
+        assigned_vpn_ip: vpn_ip,
+        mtu,
+        server_cert_sha512_hex: srv_cert_hex,
+        server_mldsa87_pub_hex: srv_mldsa_hex,
+    })
 }
 
 pub async fn server_authenticate(
     conn: &Connection, peers: &[PeerConfig], mldsa: &Mldsa87Seed,
     srv_cert_sha512: &[u8; 64], enrollment_secret_hex: &str, mtu: u16,
 ) -> Result<PeerConfig> {
-    let outer_sha512 = peer_cert_sha512(conn)?;
+    let outer_sha512 = hex::encode(peer_cert_sha512_bytes(conn)?);
     let cb = export_cb(conn)?;
     let (mut send, mut recv) = conn.accept_bi().await?;
 

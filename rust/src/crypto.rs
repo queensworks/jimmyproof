@@ -193,30 +193,21 @@ fn parse_pem(cert_pem: &str, key_pem: &str) -> Result<(Vec<CertificateDer<'stati
     Ok((certs, key))
 }
 
+fn verify_outer_sig13(
+    provider: &CryptoProvider, msg: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct,
+) -> Result<HandshakeSignatureValid, TlsError> {
+    if !ALLOWED_OUTER_SCHEMES.contains(&dss.scheme) {
+        return Err(TlsError::InvalidCertificate(rustls::CertificateError::BadSignature));
+    }
+    verify_tls13_signature(msg, cert, dss, &provider.signature_verification_algorithms)
+}
+
+fn reject_tls12() -> Result<HandshakeSignatureValid, TlsError> {
+    Err(TlsError::PeerIncompatible(rustls::PeerIncompatible::Tls12NotOfferedOrEnabled))
+}
+
 #[derive(Debug)]
 struct PinnedCertVerifier { allowed: Vec<[u8; 64]>, provider: Arc<CryptoProvider> }
-
-impl PinnedCertVerifier {
-    fn verify_sig13(&self, msg: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> {
-        if !ALLOWED_OUTER_SCHEMES.contains(&dss.scheme) {
-            return Err(TlsError::InvalidCertificate(rustls::CertificateError::BadSignature));
-        }
-        verify_tls13_signature(msg, cert, dss, &self.provider.signature_verification_algorithms)
-    }
-    fn reject_tls12() -> Result<HandshakeSignatureValid, TlsError> {
-        Err(TlsError::PeerIncompatible(rustls::PeerIncompatible::Tls12NotOfferedOrEnabled))
-    }
-}
-
-impl ServerCertVerifier for PinnedCertVerifier {
-    fn verify_server_cert(&self, cert: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, TlsError> {
-        if self.allowed.contains(&sha512_bytes(cert.as_ref())) { Ok(ServerCertVerified::assertion()) }
-        else { Err(TlsError::InvalidCertificate(rustls::CertificateError::UnknownIssuer)) }
-    }
-    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { Self::reject_tls12() }
-    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { self.verify_sig13(m, c, d) }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { ALLOWED_OUTER_SCHEMES.to_vec() }
-}
 
 impl ClientCertVerifier for PinnedCertVerifier {
     fn root_hint_subjects(&self) -> &[RustlsDn] { &[] }
@@ -224,8 +215,8 @@ impl ClientCertVerifier for PinnedCertVerifier {
         if self.allowed.contains(&sha512_bytes(cert.as_ref())) { Ok(ClientCertVerified::assertion()) }
         else { Err(TlsError::InvalidCertificate(rustls::CertificateError::UnknownIssuer)) }
     }
-    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { Self::reject_tls12() }
-    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { self.verify_sig13(m, c, d) }
+    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { reject_tls12() }
+    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { verify_outer_sig13(&self.provider, m, c, d) }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { ALLOWED_OUTER_SCHEMES.to_vec() }
 }
 
@@ -256,15 +247,8 @@ impl ServerCertVerifier for EphemeralServerCertVerifier {
     fn verify_server_cert(&self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, TlsError> {
         Ok(ServerCertVerified::assertion())
     }
-    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> {
-        Err(TlsError::PeerIncompatible(rustls::PeerIncompatible::Tls12NotOfferedOrEnabled))
-    }
-    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> {
-        if !ALLOWED_OUTER_SCHEMES.contains(&d.scheme) {
-            return Err(TlsError::InvalidCertificate(rustls::CertificateError::BadSignature));
-        }
-        verify_tls13_signature(m, c, d, &self.provider.signature_verification_algorithms)
-    }
+    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { reject_tls12() }
+    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { verify_outer_sig13(&self.provider, m, c, d) }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { ALLOWED_OUTER_SCHEMES.to_vec() }
 }
 

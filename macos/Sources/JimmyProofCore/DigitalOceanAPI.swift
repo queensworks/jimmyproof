@@ -62,9 +62,9 @@ public struct DigitalOceanAPI: Sendable {
             throw NSError(domain: "DigitalOceanAPI", code: 403,
                           userInfo: [NSLocalizedDescriptionKey: "DO token belongs to a different user account; refusing to touch deployment"])
         }
-        if let expectedTeam, actual.team != expectedTeam {
+        guard actual.team == expectedTeam else {
             throw NSError(domain: "DigitalOceanAPI", code: 403,
-                          userInfo: [NSLocalizedDescriptionKey: "DO token belongs to a different team; refusing to touch deployment"])
+                          userInfo: [NSLocalizedDescriptionKey: "DO token belongs to a different team/personal context; refusing to touch deployment"])
         }
     }
 
@@ -214,11 +214,11 @@ public struct DigitalOceanAPI: Sendable {
         guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         guard (200..<300).contains(http.statusCode) || (allow404 && http.statusCode == 404) else {
             let detail = String(data: data.prefix(200), encoding: .utf8) ?? ""
-            Self.log.error("DO \(method, privacy: .public) \(path, privacy: .public) -> HTTP \(http.statusCode) (\(ms)ms): \(detail, privacy: .public)")
+            Self.log.error("DO \(method, privacy: .public) \(path, privacy: .private) -> HTTP \(http.statusCode) (\(ms)ms): \(detail, privacy: .private)")
             throw NSError(domain: "DigitalOceanAPI", code: http.statusCode,
                           userInfo: [NSLocalizedDescriptionKey: "DO API \(http.statusCode): \(detail)"])
         }
-        Self.log.info("DO \(method, privacy: .public) \(path, privacy: .public) -> HTTP \(http.statusCode) (\(ms)ms)")
+        Self.log.info("DO \(method, privacy: .public) \(path, privacy: .private) -> HTTP \(http.statusCode) (\(ms)ms)")
         return (data, http.statusCode)
     }
 }

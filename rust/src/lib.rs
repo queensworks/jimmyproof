@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::auth::{client_authenticate, SessionParams, MAX_PEER_NAME_LEN};
-use crate::crypto::{build_client_tls, build_server_tls, sha512_hex, Mldsa87Seed, SERVER_SNI};
+use crate::crypto::{build_client_tls, build_server_tls, Mldsa87Seed, SERVER_SNI};
 use crate::verified_core::{
     is_forbidden_egress, render_verified_cloud_init, DEFAULT_CLIENT_VPN_IP, MAX_TUNNEL_MTU,
     SERVER_VPN_IP, VPN_PORT,
@@ -86,11 +86,11 @@ pub struct ServerRuntimeKeys {
 
 impl ServerRuntimeKeys {
     pub fn generate_ephemeral() -> Result<Self> {
-        let (cert_pem, key_pem, cert_sha512_hex) = gen_p384(SERVER_SNI)?;
-        let cert_sha512: [u8; 64] = hex::decode(cert_sha512_hex)?.try_into()
-            .map_err(|_| anyhow::anyhow!("invalid server cert SHA-512 len"))?;
-        let (mldsa, _) = gen_mldsa()?;
-        Ok(Self { cert_pem, key_pem, cert_sha512, mldsa })
+        use rand::RngCore;
+        let (cert_pem, key_pem, cert_sha512) = gen_p384(SERVER_SNI)?;
+        let mut seed = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut seed);
+        Ok(Self { cert_pem, key_pem, cert_sha512, mldsa: Mldsa87Seed { seed } })
     }
 }
 
@@ -100,6 +100,8 @@ pub struct ClientConfig {
     #[zeroize(skip)] pub server_addr: String,
     #[zeroize(skip)] pub server_name: String,
     pub enrollment_secret_hex: String,
+    #[zeroize(skip)] #[serde(default)] pub pinned_server_cert_sha512_hex: Option<String>,
+    #[zeroize(skip)] #[serde(default)] pub pinned_server_mldsa87_pub_hex: Option<String>,
     #[zeroize(skip)] pub client_cert_pem: String,
     pub client_key_pem: String,
     pub client_mldsa87_seed_hex: String,
@@ -149,11 +151,11 @@ pub fn send_ip_packet(conn: &quinn::Connection, pkt: Bytes) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn gen_p384(cn: &str) -> Result<(String, String, String)> {
+pub(crate) fn gen_p384(cn: &str) -> Result<(String, String, [u8; 64])> {
     use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P384_SHA384};
     let kp = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)?;
     let cert = CertificateParams::new(vec![cn.into()])?.self_signed(&kp)?;
-    Ok((cert.pem(), kp.serialize_pem(), sha512_hex(cert.der().as_ref())))
+    Ok((cert.pem(), kp.serialize_pem(), crate::crypto::sha512_bytes(cert.der().as_ref())))
 }
 
 pub(crate) fn gen_mldsa() -> Result<(Mldsa87Seed, String)> {
@@ -191,7 +193,7 @@ pub fn mint_identity(peer_name: &str, release_url: &str, release_sha512: &str) -
             name: peer_name.into(),
             vpn_ip: DEFAULT_CLIENT_VPN_IP,
             mldsa87_pub_hex: cli_pk_hex,
-            p384_cert_sha512_hex: cli_sha512,
+            p384_cert_sha512_hex: hex::encode(cli_sha512),
         }],
     };
     let cli_cfg = ClientConfig {
@@ -199,6 +201,8 @@ pub fn mint_identity(peer_name: &str, release_url: &str, release_sha512: &str) -
         server_addr: format!("REPLACE_WITH_DROPLET_IP:{VPN_PORT}"),
         server_name: SERVER_SNI.into(),
         enrollment_secret_hex: enroll_hex.to_string(),
+        pinned_server_cert_sha512_hex: None,
+        pinned_server_mldsa87_pub_hex: None,
         client_cert_pem: cli_cert,
         client_key_pem: cli_key,
         client_mldsa87_seed_hex: hex::encode(cli_seed.seed),
@@ -335,8 +339,8 @@ mod tests {
             mtu: MAX_TUNNEL_MTU as u16,
             enrollment_secret_hex: enroll_hex.clone(),
             peers: vec![
-                PeerConfig { name: "macbook".into(), vpn_ip: Ipv4Addr::new(10, 66, 0, 2), mldsa87_pub_hex: a_mp, p384_cert_sha512_hex: a_h },
-                PeerConfig { name: "iphone".into(), vpn_ip: Ipv4Addr::new(10, 66, 0, 3), mldsa87_pub_hex: b_mp, p384_cert_sha512_hex: b_h },
+                PeerConfig { name: "macbook".into(), vpn_ip: Ipv4Addr::new(10, 66, 0, 2), mldsa87_pub_hex: a_mp, p384_cert_sha512_hex: hex::encode(a_h) },
+                PeerConfig { name: "iphone".into(), vpn_ip: Ipv4Addr::new(10, 66, 0, 3), mldsa87_pub_hex: b_mp, p384_cert_sha512_hex: hex::encode(b_h) },
             ],
         };
 
@@ -366,6 +370,8 @@ mod tests {
             server_addr: addr.to_string(),
             server_name: SERVER_SNI.into(),
             enrollment_secret_hex: enroll_hex,
+            pinned_server_cert_sha512_hex: None,
+            pinned_server_mldsa87_pub_hex: None,
             client_cert_pem: a_c.clone(),
             client_key_pem: a_k.clone(),
             client_mldsa87_seed_hex: hex::encode(a_m.seed),
@@ -471,10 +477,29 @@ mod tests {
 
         let mut old_cli: ClientConfig = serde_json::from_str(&old_cli_json).unwrap();
         old_cli.server_addr = old_addr.to_string();
-        let (_ep1, conn1, _) = connect_client(&old_cli).await.unwrap();
+        let (_ep1, conn1, sess1) = connect_client(&old_cli).await.unwrap();
         send_ip_packet(&conn1, Bytes::from_static(b"ping")).unwrap();
         assert_eq!(&conn1.read_datagram().await.unwrap()[..], b"pong");
         conn1.close(0u32.into(), b"done");
+
+        // JP-26 closure test: once client pins the enrolled server keys, a second server with
+        // the SAME enrollment_secret_hex + fresh boot keys MUST be rejected!
+        let rogue_keys = ServerRuntimeKeys::generate_ephemeral().unwrap();
+        let rogue_ep = Endpoint::server(build_quic_server_config(&old_srv, &rogue_keys).unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let rogue_addr = rogue_ep.local_addr().unwrap();
+        let rogue_peers = old_srv.peers.clone();
+        let rogue_secret = old_srv.enrollment_secret_hex.clone();
+        let rogue_task = tokio::spawn(async move {
+            let c = rogue_ep.accept().await.unwrap().await.unwrap();
+            assert!(server_authenticate(&c, &rogue_peers, &rogue_keys.mldsa, &rogue_keys.cert_sha512, &rogue_secret, MAX_TUNNEL_MTU as u16).await.is_err());
+        });
+        let mut pinned_cli = old_cli.clone();
+        pinned_cli.server_addr = rogue_addr.to_string();
+        pinned_cli.pinned_server_cert_sha512_hex = Some(sess1.server_cert_sha512_hex);
+        pinned_cli.pinned_server_mldsa87_pub_hex = Some(sess1.server_mldsa87_pub_hex);
+        let pin_err = connect_client(&pinned_cli).await.unwrap_err().to_string();
+        assert!(pin_err.contains("server key continuity violation"), "unexpected error: {pin_err}");
+        rogue_task.await.unwrap();
 
         let mut new_cli: ClientConfig = serde_json::from_str(&new_cli_json).unwrap();
         new_cli.server_addr = old_addr.to_string();

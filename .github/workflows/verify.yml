@@ -37,28 +37,53 @@ jobs:
           .lake/build/bin/jimmyproofc emit-server \
             https://github.com/queensworks/jimmyproof/releases/download/v0.2.0/jimmyproof-server \
             $(printf '0%.0s' {1..128}) /tmp/dummy-server.json /tmp/jp-srv
-          sudo apt-get update -qq && sudo apt-get install -y -qq nftables cloud-init proverif
+          sudo apt-get update -qq && sudo apt-get install -y -qq nftables cloud-init ocaml-nox
           sudo nft -c -f /tmp/jp-srv/nftables.conf
           cloud-init schema --config-file /tmp/jp-srv/cloud-init.yaml
-          # Negative test: structured nft -j gate must reject permissive policy
+          # Extract and test the ACTUAL emitted ExecStartPre nft -j validator against valid + hostile fixtures (JP-20)
           python3 -c '
-          import json
-          def check(doc):
-            ch={x["chain"]["name"]:x["chain"].get("policy") for x in doc["nftables"] if "chain" in x}
-            return ch.get("input")=="drop" and ch.get("forward")=="drop"
-          assert check({"nftables":[{"chain":{"name":"input","policy":"drop"}},{"chain":{"name":"forward","policy":"drop"}}]})
-          assert not check({"nftables":[{"chain":{"name":"input","policy":"accept"}},{"chain":{"name":"forward","policy":"drop"}}]})
-          assert not check({"nftables":[]})
+          import json, os, re, subprocess, tempfile
+          ci = open("/tmp/jp-srv/cloud-init.yaml").read()
+          m = re.search(r"ExecStartPre=\+/usr/bin/(python3 -c .+)\n", ci)
+          assert m, "ExecStartPre nft check not found"
+          cmd = m.group(1)
+          good = {"nftables":[
+            {"chain":{"name":"input","policy":"drop"}},
+            {"chain":{"name":"forward","policy":"drop"}},
+            {"chain":{"name":"output","policy":"accept"}},
+            {"rule":{"chain":"output","expr":[{"match":{"right":{"prefix":{"addr":"169.254.0.0","len":16}}}},{"drop":None}]}}
+          ]}
+          hostile_accept = {"nftables": good["nftables"] + [{"rule":{"chain":"input","expr":[{"accept":None}]}}]}
+          no_output = {"nftables":[{"chain":{"name":"input","policy":"drop"}},{"chain":{"name":"forward","policy":"drop"}}]}
+          permissive = {"nftables":[{"chain":{"name":"input","policy":"accept"}},{"chain":{"name":"forward","policy":"drop"}}]}
+          with tempfile.TemporaryDirectory() as td:
+            nft_bin = os.path.join(td, "nft")
+            def run_case(doc):
+              open(os.path.join(td, "out.json"), "w").write(json.dumps(doc))
+              open(nft_bin, "w").write(f"#!/bin/sh\ncat {td}/out.json\n")
+              os.chmod(nft_bin, 0o755)
+              env = dict(os.environ, PATH=td + ":" + os.environ["PATH"])
+              return subprocess.run(cmd, shell=True, env=env).returncode
+            assert run_case(good) == 0, "valid nftables rejected"
+            assert run_case(hostile_accept) != 0, "unconditional accept not rejected"
+            assert run_case(no_output) != 0, "missing output IMDS drop not rejected"
+            assert run_case(permissive) != 0, "permissive input policy not rejected"
+            assert run_case({"nftables":[]}) != 0, "empty nftables not rejected"
           '
-          # Run ProVerif formal protocol verification (6 security properties + 1 non-vacuity reachability check)
-          proverif protocol/jimmyproof.pv | tee /tmp/proverif.out
-          grep -q "RESULT not attacker(tunnel_payload_c\[\]) is true\." /tmp/proverif.out
-          grep -q "RESULT not attacker(tunnel_payload_s\[\]) is true\." /tmp/proverif.out
+          # Build checksum-verified upstream ProVerif 2.05 and verify all 7 queries (JP-28, JP-29)
+          curl -fsSL https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz -o /tmp/proverif2.05.tar.gz
+          printf '%s  %s\n' '4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4' '/tmp/proverif2.05.tar.gz' | sha256sum -c -
+          tar -xzf /tmp/proverif2.05.tar.gz -C /tmp
+          (cd /tmp/proverif2.05 && ./build)
+          /tmp/proverif2.05/proverif protocol/jimmyproof.pv | tee /tmp/proverif.out
+          grep -q "RESULT not attacker_p1(tunnel_payload_c\[\]) is true\." /tmp/proverif.out
+          grep -q "RESULT not attacker_p1(tunnel_payload_s\[\]) is true\." /tmp/proverif.out
           grep -q "RESULT inj-event(ClientAuthServer(.*)) ==> inj-event(ServerBegin(.*)) is true\." /tmp/proverif.out
           grep -q "RESULT inj-event(ServerAuthClient(.*)) ==> inj-event(ClientBegin(.*)) is true\." /tmp/proverif.out
-          grep -q "RESULT event(ServerAcceptTunnelPkt(.*)) ==> event(ServerAuthClient(.*)) is true\." /tmp/proverif.out
-          grep -q "RESULT event(ClientSendTunnelPkt(.*)) ==> event(ClientAuthServer(.*)) is true\." /tmp/proverif.out
-          grep -q "RESULT not event(ServerAcceptTunnelPkt(.*)) is false\." /tmp/proverif.out
+          grep -q "RESULT event(ServerAcceptTunnelPkt(.*)) ==> event(ClientSendTunnelPkt(.*)) is true\." /tmp/proverif.out
+          grep -q "RESULT event(ClientAcceptTunnelPkt(.*)) ==> event(ServerSendTunnelPkt(.*)) is true\." /tmp/proverif.out
+          grep -q "RESULT not event(ClientAcceptTunnelPkt(.*)) is false\." /tmp/proverif.out
+          test "$(grep -c '^RESULT ' /tmp/proverif.out)" -eq 7
 
   verify-rust-and-kani:
     name: Supply-Chain Audit, Rust Tests, Kani MIR & Static Musl Build

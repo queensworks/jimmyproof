@@ -64,9 +64,20 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     guard let handle else {
                         self.lock.withLock { if self.state == .starting && self.startGeneration == gen { self.state = .idle } }
                         let msg = errDetail.map { "Handshake failed: \($0)" } ?? "MLKEM1024 / ML-DSA-87 handshake failed"
-                        self.log.error("\(msg, privacy: .public)")
+                        self.log.error("Handshake failed: \(msg, privacy: .private)")
                         completionHandler(self.err(2, msg))
                         return
+                    }
+
+                    // JP-26: Persist pinned server boot keys after first enrollment so reconnects reject replacement keys.
+                    if let pinnedPtr = jp_tunnel_take_pinned_profile(handle) {
+                        defer { jp_free_string(pinnedPtr) }
+                        let pinnedJson = String(cString: pinnedPtr)
+                        do {
+                            try KeychainStore.save(pinnedJson, for: .clientProfileJson)
+                        } catch {
+                            self.log.error("Failed to persist pinned server keys: \(error.localizedDescription, privacy: .private)")
+                        }
                     }
 
                     let stillStarting = self.lock.withLock { () -> Bool in
@@ -102,14 +113,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                         guard let self else { completionHandler(error); return }
                         self.ctrlQueue.async {
                             let stillRunning = self.lock.withLock { self.state == .running && self.startGeneration == gen }
-                            if let error {
+                            if error != nil || !stillRunning {
                                 if self.lock.withLock({ self.startGeneration == gen }) { self.teardownLocked() }
-                                completionHandler(error)
-                                return
-                            }
-                            guard stillRunning else {
-                                if self.lock.withLock({ self.startGeneration == gen }) { self.teardownLocked() }
-                                completionHandler(self.err(4, "Tunnel dropped before network settings applied"))
+                                completionHandler(error ?? self.err(4, "Tunnel dropped before network settings applied"))
                                 return
                             }
                             self.readOutboundLoop(generation: gen)

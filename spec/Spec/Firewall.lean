@@ -34,31 +34,25 @@ inductive NftRule where
   | dropAll
   deriving DecidableEq, Repr
 
-def evalChain (rules : List NftRule) (p : Packet) : Verdict :=
+@[simp] def evalChainWith (defaultVerdict : Verdict) (rules : List NftRule) (p : Packet) : Verdict :=
   match rules with
-  | [] => .drop
+  | [] => defaultVerdict
   | r :: rs =>
     match r with
-    | .acceptIif i          => if p.iif == i then .accept else evalChain rs p
-    | .acceptEstRel         => if p.state == .estRel then .accept else evalChain rs p
-    | .dropInvalid          => if p.state == .invalid then .drop else evalChain rs p
-    | .acceptUdp i port     => if p.iif == i && p.proto == .udp && p.dstPort == port then .accept else evalChain rs p
-    | .dropEgressFrom i cs  => if p.iif == i && cs.any (p.dstIp.inCidr ·) then .drop else evalChain rs p
-    | .dropHairpin i        => if p.iif == i && p.oif == i then .drop else evalChain rs p
-    | .clampTcpMss _        => evalChain rs p
-    | .acceptFwd i o src    => if p.iif == i && p.oif == o && p.srcIp.inCidr src then .accept else evalChain rs p
-    | .acceptReturn i o dst => if p.iif == i && p.oif == o && p.state == .estRel && p.dstIp.inCidr dst then .accept else evalChain rs p
-    | .dropDst c            => if p.dstIp.inCidr c then .drop else evalChain rs p
+    | .acceptIif i          => if p.iif == i then .accept else evalChainWith defaultVerdict rs p
+    | .acceptEstRel         => if p.state == .estRel then .accept else evalChainWith defaultVerdict rs p
+    | .dropInvalid          => if p.state == .invalid then .drop else evalChainWith defaultVerdict rs p
+    | .acceptUdp i port     => if p.iif == i && p.proto == .udp && p.dstPort == port then .accept else evalChainWith defaultVerdict rs p
+    | .dropEgressFrom i cs  => if p.iif == i && cs.any (p.dstIp.inCidr ·) then .drop else evalChainWith defaultVerdict rs p
+    | .dropHairpin i        => if p.iif == i && p.oif == i then .drop else evalChainWith defaultVerdict rs p
+    | .clampTcpMss _        => evalChainWith defaultVerdict rs p
+    | .acceptFwd i o src    => if p.iif == i && p.oif == o && p.srcIp.inCidr src then .accept else evalChainWith defaultVerdict rs p
+    | .acceptReturn i o dst => if p.iif == i && p.oif == o && p.state == .estRel && p.dstIp.inCidr dst then .accept else evalChainWith defaultVerdict rs p
+    | .dropDst c            => if p.dstIp.inCidr c then .drop else evalChainWith defaultVerdict rs p
     | .dropAll              => .drop
 
-def evalOutputChain (rules : List NftRule) (p : Packet) : Verdict :=
-  match rules with
-  | [] => .accept
-  | r :: rs =>
-    match r with
-    | .dropDst c => if p.dstIp.inCidr c then .drop else evalOutputChain rs p
-    | .dropAll   => .drop
-    | _          => evalOutputChain rs p
+def evalChain (rules : List NftRule) (p : Packet) : Verdict := evalChainWith .drop rules p
+def evalOutputChain (rules : List NftRule) (p : Packet) : Verdict := evalChainWith .accept rules p
 
 def renderNftRule : NftRule → String
   | .acceptIif i          => s!"        iifname \"{i}\" accept"

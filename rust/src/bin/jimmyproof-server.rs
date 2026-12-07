@@ -25,11 +25,16 @@ async fn main() -> Result<()> {
         .init();
 
     let path = std::env::args().nth(1).unwrap_or_else(|| "/etc/jimmyproof/server.json".into());
-    let cfg: ServerConfig = serde_json::from_str(&std::fs::read_to_string(&path).with_context(|| format!("read {path}"))?)?;
+    let raw = zeroize::Zeroizing::new(std::fs::read_to_string(&path).with_context(|| format!("read {path}"))?);
+    let cfg: ServerConfig = serde_json::from_str(&raw)?;
+    drop(raw);
 
     let listen: SocketAddr = cfg.listen_addr.parse()?;
     if cfg.tun_name != "tun0" || listen.port() != VPN_PORT || cfg.server_vpn_ip != SERVER_VPN_IP || cfg.mtu != MAX_TUNNEL_MTU as u16 {
         bail!("server config violates Lean verified_core contract (tun0, port {VPN_PORT}, {SERVER_VPN_IP}, MTU {MAX_TUNNEL_MTU})");
+    }
+    if cfg.peers.len() != 1 {
+        bail!("sealed server requires exactly 1 peer per enrollment secret (got {})", cfg.peers.len());
     }
     let (mut names, mut ips, mut certs, mut pks) = (HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new());
     for p in &cfg.peers {
@@ -50,6 +55,7 @@ async fn main() -> Result<()> {
         bail!("invalid enrollment_secret_hex (expected {} hex chars)", ENROLL_SECRET_LEN * 2);
     }
     let keys = Arc::new(ServerRuntimeKeys::generate_ephemeral()?);
+    let secret = Arc::new(zeroize::Zeroizing::new(cfg.enrollment_secret_hex.clone()));
     let ep = Endpoint::server(build_quic_server_config(&cfg, &keys)?, listen)?;
     info!(%listen, peers = cfg.peers.len(), mtu = cfg.mtu, "JimmyProof sealed server listening (boot-generated RAM keys)");
 
@@ -61,15 +67,15 @@ async fn main() -> Result<()> {
 
     loop {
         let inc = tokio::select! {
-            reason = &mut tun_fail_rx => {
-                bail!("TUN worker exited unexpectedly: {}", reason.unwrap_or_else(|_| "channel closed".into()));
+            reason = tun_fail_rx.recv() => {
+                bail!("TUN worker exited unexpectedly: {}", reason.unwrap_or_else(|| "channel closed".into()));
             }
             maybe_inc = ep.accept() => match maybe_inc { Some(i) => i, None => break },
         };
         if !inc.remote_address_validated() { let _ = inc.retry(); continue; }
         let Ok(hs_p) = hs_lim.clone().try_acquire_owned() else { continue; };
         let (peers, keys, secret, table, tx, mtu, al) = (
-            cfg.peers.clone(), keys.clone(), cfg.enrollment_secret_hex.clone(),
+            cfg.peers.clone(), keys.clone(), secret.clone(),
             table.clone(), tun_tx.clone(), cfg.mtu, auth_lim.clone(),
         );
         tokio::spawn(async move {
@@ -100,7 +106,7 @@ async fn main() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_tun(cfg: &ServerConfig, table: PeerTable, mut rx: mpsc::Receiver<Vec<u8>>) -> Result<tokio::sync::oneshot::Receiver<String>> {
+fn spawn_tun(cfg: &ServerConfig, table: PeerTable, mut rx: mpsc::Receiver<Vec<u8>>) -> Result<mpsc::Receiver<String>> {
     use bytes::Bytes;
     use jimmyproof::parse_ipv4;
     use jimmyproof::verified_core::is_forbidden_egress;
@@ -110,8 +116,7 @@ fn spawn_tun(cfg: &ServerConfig, table: PeerTable, mut rx: mpsc::Receiver<Vec<u8
     let mut tcfg = tun::Configuration::default();
     tcfg.tun_name(&cfg.tun_name).address(cfg.server_vpn_ip).netmask((255, 255, 255, 0)).mtu(cfg.mtu).up();
     let (mut r, mut w) = tokio::io::split(tun::create_as_async(&tcfg)?);
-    let (fail_tx, fail_rx) = tokio::sync::oneshot::channel();
-    let fail_tx = Arc::new(tokio::sync::Mutex::new(Some(fail_tx)));
+    let (fail_tx, fail_rx) = mpsc::channel::<String>(2);
     let f1 = fail_tx.clone();
     let f2 = fail_tx;
 
@@ -121,25 +126,19 @@ fn spawn_tun(cfg: &ServerConfig, table: PeerTable, mut rx: mpsc::Receiver<Vec<u8
             if let Err(e) = w.write(&pkt).await {
                 consecutive_errs += 1;
                 error!("tun write error ({consecutive_errs}): {e}");
-                if consecutive_errs >= 16 {
-                    if let Some(tx) = f1.lock().await.take() { let _ = tx.send(format!("tun write failed: {e}")); }
-                    return;
-                }
+                if consecutive_errs >= 16 { let _ = f1.try_send(format!("tun write failed: {e}")); return; }
             } else {
                 consecutive_errs = 0;
             }
         }
-        if let Some(tx) = f1.lock().await.take() { let _ = tx.send("tun_rx channel closed".into()); }
+        let _ = f1.try_send("tun_rx channel closed".into());
     });
     tokio::spawn(async move {
         let mut buf = vec![0u8; 2048];
         let mut consecutive_errs = 0u32;
         loop {
             match r.read(&mut buf).await {
-                Ok(0) => {
-                    if let Some(tx) = f2.lock().await.take() { let _ = tx.send("tun EOF".into()); }
-                    break;
-                }
+                Ok(0) => { let _ = f2.try_send("tun EOF".into()); break; }
                 Ok(n) => {
                     consecutive_errs = 0;
                     if let Some(meta) = parse_ipv4(&buf[..n]) {
@@ -155,10 +154,7 @@ fn spawn_tun(cfg: &ServerConfig, table: PeerTable, mut rx: mpsc::Receiver<Vec<u8
                 Err(e) => {
                     consecutive_errs += 1;
                     error!("tun read error ({consecutive_errs}): {e}");
-                    if consecutive_errs >= 16 {
-                        if let Some(tx) = f2.lock().await.take() { let _ = tx.send(format!("tun read failed: {e}")); }
-                        break;
-                    }
+                    if consecutive_errs >= 16 { let _ = f2.try_send(format!("tun read failed: {e}")); break; }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
@@ -168,10 +164,10 @@ fn spawn_tun(cfg: &ServerConfig, table: PeerTable, mut rx: mpsc::Receiver<Vec<u8
 }
 
 #[cfg(not(target_os = "linux"))]
-fn spawn_tun(_: &ServerConfig, _: PeerTable, mut rx: mpsc::Receiver<Vec<u8>>) -> Result<tokio::sync::oneshot::Receiver<String>> {
-    let (_fail_tx, fail_rx) = tokio::sync::oneshot::channel();
+fn spawn_tun(_: &ServerConfig, _: PeerTable, mut rx: mpsc::Receiver<Vec<u8>>) -> Result<mpsc::Receiver<String>> {
+    let (fail_tx, fail_rx) = mpsc::channel::<String>(1);
     tokio::spawn(async move {
-        let _keep = _fail_tx;
+        let _keep = fail_tx;
         while rx.recv().await.is_some() {}
     });
     Ok(fail_rx)

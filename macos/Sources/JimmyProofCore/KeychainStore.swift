@@ -59,8 +59,9 @@ public enum KeychainStore {
         var out: AnyObject?
         let st = SecItemCopyMatching(q as CFDictionary, &out)
         if st == errSecItemNotFound { return nil }
-        guard st == errSecSuccess, let d = out as? Data, let s = String(data: d, encoding: .utf8) else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(st))
+        guard st == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(st)) }
+        guard let d = out as? Data, let s = String(data: d, encoding: .utf8) else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(errSecDecode))
         }
         return s
     }

@@ -39,27 +39,24 @@ final class VPNViewModel: ObservableObject {
         releaseUrlInput = KeychainStore.load(for: .releaseUrl) ?? ""
         releaseSha512Input = KeychainStore.load(for: .releaseSha512) ?? ""
         showSetup = !isConfigured
-        do {
-            if let raw = try KeychainStore.loadStrict(for: .activeBoxJson) {
-                activeBox = try JSONDecoder().decode(DeployedBox.self, from: Data(raw.utf8))
-            }
-        } catch {
-            storageBlocked = true
-            errorMessage = "Unreadable saved box record; refusing new deployment: \(error.localizedDescription)"
-        }
-        do {
-            if let raw = try KeychainStore.loadStrict(for: .pendingBoxJson) {
-                pendingBox = try JSONDecoder().decode(PendingBox.self, from: Data(raw.utf8))
-            }
-        } catch {
-            storageBlocked = true
-            errorMessage = "Unreadable pending box record; refusing new deployment: \(error.localizedDescription)"
-        }
+        activeBox = loadBox(.activeBoxJson, label: "saved box")
+        pendingBox = loadBox(.pendingBoxJson, label: "pending box")
         _ = NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.syncCurrentManagerStatus() }
         }
         log.info("JimmyProofApp init: configured=\(self.isConfigured) activeBox=\(self.activeBox?.dropletId ?? 0) pendingBox=\(self.pendingBox != nil)")
         Task { @MainActor in await self.loadManagerOnce() }
+    }
+
+    private func loadBox<T: Decodable>(_ key: KeychainStore.Key, label: String) -> T? {
+        do {
+            guard let raw = try KeychainStore.loadStrict(for: key) else { return nil }
+            return try JSONDecoder().decode(T.self, from: Data(raw.utf8))
+        } catch {
+            storageBlocked = true
+            errorMessage = "Unreadable \(label) record; refusing new deployment: \(error.localizedDescription)"
+            return nil
+        }
     }
 
     private func loadManagerOnce() async {
@@ -96,7 +93,7 @@ final class VPNViewModel: ObservableObject {
                 conn.fetchLastDisconnectError { [weak self] err in
                     if let err {
                         Task { @MainActor in
-                            self?.log.error("Tunnel disconnect error: \(err.localizedDescription, privacy: .public)")
+                            self?.log.error("Tunnel disconnect error: \(err.localizedDescription, privacy: .private)")
                             if self?.isBootRetrying == false { self?.errorMessage = err.localizedDescription }
                         }
                     }
@@ -183,7 +180,7 @@ final class VPNViewModel: ObservableObject {
                     self?.pendingBox = pending
                 }
                 let spinSec = Int(Date().timeIntervalSince(spinStart))
-                log.info("connectOrSpinUp: Droplet \(box.dropletId) active at \(box.publicIpv4, privacy: .public) (fw=\(box.firewallId, privacy: .public)) in \(spinSec)s")
+                log.info("connectOrSpinUp: Droplet \(box.dropletId) active at \(box.publicIpv4, privacy: .private) (fw=\(box.firewallId, privacy: .private)) in \(spinSec)s")
                 let boxData = try JSONEncoder().encode(box)
                 try KeychainStore.save(String(decoding: boxData, as: UTF8.self), for: .activeBoxJson)
                 activeBox = box; freshlyCreated = true
@@ -199,13 +196,13 @@ final class VPNViewModel: ObservableObject {
                 for attempt in 1...maxAttempts {
                     errorMessage = nil
                     statusText = "3/3 · MLKEM1024 + ML-DSA-87 handshake (\(attempt)/\(maxAttempts))…"
-                    log.info("Cold-boot handshake attempt \(attempt)/\(maxAttempts) to \(box.publicIpv4, privacy: .public)")
+                    log.info("Cold-boot handshake attempt \(attempt)/\(maxAttempts) to \(box.publicIpv4, privacy: .private)")
                     try await startTunnel(box)
                     let outcome = await waitForTunnelOutcome(timeoutSeconds: 13)
                     log.info("Cold-boot handshake attempt \(attempt)/\(maxAttempts) outcome=\(outcome.rawValue)")
                     if outcome == .connected { break }
                     let lastErr = await fetchLastDisconnectError()
-                    if let lastErr { log.warning("Attempt \(attempt)/\(maxAttempts) disconnect error: \(lastErr, privacy: .public)") }
+                    if let lastErr { log.warning("Attempt \(attempt)/\(maxAttempts) disconnect error: \(lastErr, privacy: .private)") }
                     if attempt == maxAttempts || (lastErr != nil && !(lastErr!.contains("deadline has elapsed"))) {
                         errorMessage = lastErr ?? "MLKEM1024 / ML-DSA-87 handshake failed"
                         statusText = "Box Warm · Disconnected"
@@ -215,11 +212,11 @@ final class VPNViewModel: ObservableObject {
                 }
             } else {
                 statusText = "3/3 · MLKEM1024 + ML-DSA-87 handshake…"
-                log.info("Reconnecting to warm box \(box.dropletId) at \(box.publicIpv4, privacy: .public)")
+                log.info("Reconnecting to warm box \(box.dropletId) at \(box.publicIpv4, privacy: .private)")
                 try await startTunnel(box)
             }
         } catch {
-            log.error("connectOrSpinUp failed: \(error.localizedDescription, privacy: .public)")
+            log.error("connectOrSpinUp failed: \(error.localizedDescription, privacy: .private)")
             errorMessage = error.localizedDescription
             statusText = activeBox == nil ? "Unbolted · No Box" : "Box Warm · Disconnected"
         }
@@ -272,7 +269,7 @@ final class VPNViewModel: ObservableObject {
             log.info("disconnectAndDestroy: completed cleanly")
             statusText = "Box burned · Identity revoked"
         } catch {
-            log.error("disconnectAndDestroy failed: \(error.localizedDescription, privacy: .public)")
+            log.error("disconnectAndDestroy failed: \(error.localizedDescription, privacy: .private)")
             errorMessage = "Burn incomplete: \(error.localizedDescription)"
         }
         isBusy = false

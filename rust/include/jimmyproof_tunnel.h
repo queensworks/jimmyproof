@@ -23,6 +23,8 @@ JpTunnelHandle *jp_tunnel_start(
     char **out_err_utf8
 );
 int32_t jp_tunnel_send_packet(JpTunnelHandle *handle, const uint8_t *data, size_t len);
+/// If this session completed initial enrollment, returns updated client profile JSON with pinned server keys (free with `jp_free_string`), else NULL.
+char *jp_tunnel_take_pinned_profile(JpTunnelHandle *handle);
 void jp_tunnel_stop(JpTunnelHandle *handle);
 
 /// Mint a fresh P-384 + ML-DSA-87 identity bundle in RAM and render Lean-verified `cloud-init.yaml`.

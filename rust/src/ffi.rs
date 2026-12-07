@@ -25,6 +25,7 @@ pub struct JpTunnelHandle {
     rt: Runtime,
     conn: quinn::Connection,
     assigned_ip: Ipv4Addr,
+    pinned_profile_json: Option<zeroize::Zeroizing<String>>,
     _endpoint: quinn::Endpoint,
 }
 
@@ -57,7 +58,17 @@ unsafe fn start_inner(
         on_disc(_guard.ptr);
     });
 
-    Ok(Box::into_raw(Box::new(JpTunnelHandle { rt, conn, assigned_ip, _endpoint: endpoint })))
+    let pinned_profile_json = if cfg.pinned_server_cert_sha512_hex.is_none() {
+        let mut updated = cfg.clone();
+        updated.server_addr = format!("REPLACE_WITH_DROPLET_IP:{}", crate::verified_core::VPN_PORT);
+        updated.pinned_server_cert_sha512_hex = Some(session.server_cert_sha512_hex.clone());
+        updated.pinned_server_mldsa87_pub_hex = Some(session.server_mldsa87_pub_hex.clone());
+        Some(zeroize::Zeroizing::new(serde_json::to_string_pretty(&updated)?))
+    } else {
+        None
+    };
+
+    Ok(Box::into_raw(Box::new(JpTunnelHandle { rt, conn, assigned_ip, pinned_profile_json, _endpoint: endpoint })))
 }
 
 #[no_mangle]
@@ -98,6 +109,16 @@ pub unsafe extern "C" fn jp_tunnel_send_packet(handle: *mut JpTunnelHandle, data
         if send_ip_packet(&(*handle).conn, Bytes::copy_from_slice(pkt)).is_ok() { 0 } else { -1 }
     }))
     .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn jp_tunnel_take_pinned_profile(handle: *mut JpTunnelHandle) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() { return std::ptr::null_mut(); }
+        let Some(json) = (*handle).pinned_profile_json.take() else { return std::ptr::null_mut(); };
+        CString::new(json.as_str()).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
