@@ -40,44 +40,71 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq nftables cloud-init ocaml-nox
           sudo nft -c -f /tmp/jp-srv/nftables.conf
           cloud-init schema --config-file /tmp/jp-srv/cloud-init.yaml
-          # Extract and test the ACTUAL emitted /usr/local/sbin/jp-check-nft against valid + 7 hostile fixtures (JP-20)
+          # Extract and test the ACTUAL emitted /usr/local/sbin/jp-check-nft against canonical + 11 hostile fixtures (JP-20)
           python3 -c '
-          import json, os, subprocess, tempfile, yaml
+          import copy, json, os, subprocess, tempfile, yaml
           ci = yaml.safe_load(open("/tmp/jp-srv/cloud-init.yaml"))
           script = next(f["content"] for f in ci["write_files"] if f["path"] == "/usr/local/sbin/jp-check-nft")
-          good = {"nftables":[
+          def m(op, l, r): return {"match": {"op": op, "left": l, "right": r}}
+          IIF={"meta":{"key":"iifname"}}; OIF={"meta":{"key":"oifname"}}; CTS={"ct":{"key":"state"}}
+          IPD={"payload":{"protocol":"ip","field":"daddr"}}; IPS={"payload":{"protocol":"ip","field":"saddr"}}
+          VPN={"prefix":{"addr":"10.66.0.0","len":24}}; IMDS={"prefix":{"addr":"169.254.0.0","len":16}}
+          FORB={"set":[{"prefix":{"addr":a,"len":l}} for a,l in [("169.254.0.0",16),("127.0.0.0",8),("0.0.0.0",8),("10.0.0.0",8),("172.16.0.0",12),("192.168.0.0",16),("100.64.0.0",10),("224.0.0.0",4),("240.0.0.0",4)]]}
+          good_inet = {"nftables":[
             {"chain":{"name":"input","type":"filter","hook":"input","policy":"drop"}},
             {"chain":{"name":"forward","type":"filter","hook":"forward","policy":"drop"}},
             {"chain":{"name":"output","type":"filter","hook":"output","policy":"accept"}},
-            {"rule":{"chain":"input","expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"lo"}},{"accept":None}]}},
-            {"rule":{"chain":"input","expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"eth0"}},{"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":443}},{"accept":None}]}},
-            {"rule":{"chain":"output","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":{"prefix":{"addr":"169.254.0.0","len":16}}}},{"drop":None}]}}
+            {"rule":{"chain":"input","expr":[m("==",IIF,"lo"),{"accept":None}]}},
+            {"rule":{"chain":"input","expr":[m("in",CTS,"invalid"),{"drop":None}]}},
+            {"rule":{"chain":"input","expr":[m("in",CTS,["established","related"]),{"accept":None}]}},
+            {"rule":{"chain":"input","expr":[m("==",IIF,"eth0"),m("==",{"payload":{"protocol":"udp","field":"dport"}},443),{"accept":None}]}},
+            {"rule":{"chain":"input","expr":[{"drop":None}]}},
+            {"rule":{"chain":"forward","expr":[m("in",CTS,"invalid"),{"drop":None}]}},
+            {"rule":{"chain":"forward","expr":[m("==",IIF,"tun0"),m("==",IPD,FORB),{"drop":None}]}},
+            {"rule":{"chain":"forward","expr":[m("==",IIF,"tun0"),m("==",OIF,"tun0"),{"drop":None}]}},
+            {"rule":{"chain":"forward","expr":[{"mangle":{"key":"mss","value":1112}}]}},
+            {"rule":{"chain":"forward","expr":[m("==",IIF,"eth0"),m("==",OIF,"tun0"),m("in",CTS,["established","related"]),m("==",IPD,VPN),{"accept":None}]}},
+            {"rule":{"chain":"forward","expr":[m("==",IIF,"tun0"),m("==",OIF,"eth0"),m("==",IPS,VPN),{"accept":None}]}},
+            {"rule":{"chain":"forward","expr":[{"drop":None}]}},
+            {"rule":{"chain":"output","expr":[m("==",IPD,IMDS),{"drop":None}]}}
           ]}
+          good_nat = {"nftables":[
+            {"chain":{"name":"postrouting","type":"nat","hook":"postrouting","policy":"accept"}},
+            {"rule":{"chain":"postrouting","expr":[m("==",IPS,VPN),m("==",OIF,"eth0"),{"masquerade":None}]}}
+          ]}
+          def mut(fn):
+            d = copy.deepcopy(good_inet); fn(d["nftables"]); return d
           cases = [
-            ("valid", good, True),
-            ("bare_input_accept", {"nftables": good["nftables"] + [{"rule":{"chain":"input","expr":[{"accept":None}]}}]}, False),
-            ("input_accept_all_ipv4", {"nftables": good["nftables"] + [{"rule":{"chain":"input","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":{"prefix":{"addr":"0.0.0.0","len":0}}}},{"accept":None}]}}]}, False),
-            ("output_accept_before_imds", {"nftables": good["nftables"][:5] + [{"rule":{"chain":"output","expr":[{"accept":None}]}}, good["nftables"][5]]}, False),
-            ("output_saddr_not_daddr", {"nftables": good["nftables"][:5] + [{"rule":{"chain":"output","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":{"prefix":{"addr":"169.254.0.0","len":16}}}},{"drop":None}]}}]}, False),
-            ("unhooked_output", {"nftables": [good["nftables"][0], good["nftables"][1], {"chain":{"name":"output","policy":"accept"}}, good["nftables"][5]]}, False),
-            ("permissive_input", {"nftables": [{"chain":{"name":"input","type":"filter","hook":"input","policy":"accept"}}, good["nftables"][1], good["nftables"][2], good["nftables"][5]]}, False),
-            ("empty", {"nftables":[]}, False),
+            ("valid", good_inet, good_nat, True),
+            ("empty_rules", {"nftables": good_inet["nftables"][:3]}, good_nat, False),
+            ("vmap_input", mut(lambda n: n.append({"rule":{"chain":"input","expr":[{"vmap":{}}]}})), good_nat, False),
+            ("queue_input", mut(lambda n: n.append({"rule":{"chain":"input","expr":[{"queue":{"flags":["bypass"]}}]}})), good_nat, False),
+            ("limit_on_imds", mut(lambda n: n[15]["rule"]["expr"].insert(1, {"limit":{"rate":1}})), good_nat, False),
+            ("missing_fwd_forb", mut(lambda n: n.pop(9)), good_nat, False),
+            ("unsolicited_eth0_fwd", mut(lambda n: n[12]["rule"]["expr"].pop(2)), good_nat, False),
+            ("iif_neq_eth0", mut(lambda n: n[12]["rule"]["expr"][0]["match"].__setitem__("op", "!=")), good_nat, False),
+            ("output_accept_first", mut(lambda n: n.insert(15, {"rule":{"chain":"output","expr":[{"accept":None}]}})), good_nat, False),
+            ("output_saddr", mut(lambda n: n[15]["rule"]["expr"][0]["match"].__setitem__("left", IPS)), good_nat, False),
+            ("unhooked_output", mut(lambda n: n[2]["chain"].pop("hook")), good_nat, False),
+            ("missing_nat", good_inet, {"nftables":[]}, False),
           ]
           with tempfile.TemporaryDirectory() as td:
             chk = os.path.join(td, "jp-check-nft")
             open(chk, "w").write(script); os.chmod(chk, 0o755)
             nft_bin = os.path.join(td, "nft")
-            for name, doc, expect_ok in cases:
-              open(os.path.join(td, "out.json"), "w").write(json.dumps(doc))
-              open(nft_bin, "w").write(f"#!/bin/sh\ncat {td}/out.json\n"); os.chmod(nft_bin, 0o755)
+            for name, inet_doc, nat_doc, expect_ok in cases:
+              open(os.path.join(td, "inet.json"), "w").write(json.dumps(inet_doc))
+              open(os.path.join(td, "nat.json"), "w").write(json.dumps(nat_doc))
+              open(nft_bin, "w").write(f"#!/bin/sh\nif [ \"$5\" = \"jimmyproof_nat\" ]; then cat {td}/nat.json; else cat {td}/inet.json; fi\n")
+              os.chmod(nft_bin, 0o755)
               rc = subprocess.run([chk], env=dict(os.environ, PATH=td + ":" + os.environ["PATH"])).returncode
               assert (rc == 0) == expect_ok, f"fixture {name} failed (rc={rc}, expect_ok={expect_ok})"
           '
-          # Build checksum-verified upstream ProVerif 2.05 (noninteractive verifier only; no lablgtk2 needed)
+          # Build checksum-verified upstream ProVerif 2.05 (explicit -nointeract; propagates failures)
           curl -fsSL https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz -o /tmp/proverif2.05.tar.gz
           printf '%s  %s\n' '4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4' '/tmp/proverif2.05.tar.gz' | sha256sum -c -
           tar -xzf /tmp/proverif2.05.tar.gz -C /tmp
-          (cd /tmp/proverif2.05 && ./build || true)
+          (cd /tmp/proverif2.05 && ./build -nointeract)
           test -x /tmp/proverif2.05/proverif
           /tmp/proverif2.05/proverif protocol/jimmyproof.pv | tee /tmp/proverif.out
           grep -q "RESULT not attacker_p1(tunnel_payload_c\[\]) is true\." /tmp/proverif.out

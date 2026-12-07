@@ -498,7 +498,7 @@ mod tests {
         pinned_cli.pinned_server_cert_sha512_hex = Some(sess1.server_cert_sha512_hex);
         pinned_cli.pinned_server_mldsa87_pub_hex = Some(sess1.server_mldsa87_pub_hex);
         let pin_err = connect_client(&pinned_cli).await.unwrap_err().to_string();
-        assert!(pin_err.contains("server key continuity violation"), "unexpected error: {pin_err}");
+        assert!(pin_err.contains("server key mismatch"), "unexpected error: {pin_err}");
         rogue_task.await.unwrap();
 
         let mut new_cli: ClientConfig = serde_json::from_str(&new_cli_json).unwrap();

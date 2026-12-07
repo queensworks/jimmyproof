@@ -1,8 +1,13 @@
+import CryptoKit
 import Foundation
 import Security
 
 public enum KeychainStore {
     private static let service = "com.jimmyproof.vpn"
+
+    private static func tag(_ value: String) -> Data {
+        Data(SHA256.hash(data: Data(value.utf8)))
+    }
 
     /// Resolves `$(AppIdentifierPrefix)group.com.jimmyproof.vpn` from the signed app/extension Info.plist.
     /// Returns `nil` in unsigned/unprovisioned builds so dev runs don't fail with `-34018`.
@@ -41,25 +46,26 @@ public enum KeychainStore {
 
     public static func save(_ value: String, for key: Key) throws {
         let data = Data(value.utf8)
+        let attrs: [String: Any] = [kSecValueData as String: data, kSecAttrGeneric as String: tag(value)]
         let q = baseQuery(key)
-        let upd = SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        let upd = SecItemUpdate(q as CFDictionary, attrs as CFDictionary)
         if upd == errSecSuccess { return }
         if upd != errSecItemNotFound { throw NSError(domain: NSOSStatusErrorDomain, code: Int(upd)) }
         var add = q
         add[kSecValueData as String] = data
+        add[kSecAttrGeneric as String] = tag(value)
         add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         let st = SecItemAdd(add as CFDictionary, nil)
         guard st == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(st)) }
     }
 
-    /// Atomically updates an existing item ONLY if it still exists and equals `expected` (never creates a new item).
-    /// Prevents a stale handshake from resurrecting a burned profile or overwriting a newer deployment (JP-26 / JP-31).
+    /// Atomically updates an existing item in `securityd` ONLY if its `kSecAttrGeneric` SHA-256 tag still matches `expected`.
+    /// Never calls `SecItemAdd`, eliminating TOCTOU against concurrent Burn or redeployment (JP-26 / JP-31).
     public static func updateIfMatching(expected: String, replacement: String, for key: Key) throws {
-        guard let current = try loadStrict(for: key), current == expected else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(errSecItemNotFound),
-                          userInfo: [NSLocalizedDescriptionKey: "Client profile was revoked or replaced during handshake"])
-        }
-        let st = SecItemUpdate(baseQuery(key) as CFDictionary, [kSecValueData as String: Data(replacement.utf8)] as CFDictionary)
+        var q = baseQuery(key)
+        q[kSecAttrGeneric as String] = tag(expected)
+        let attrs: [String: Any] = [kSecValueData as String: Data(replacement.utf8), kSecAttrGeneric as String: tag(replacement)]
+        let st = SecItemUpdate(q as CFDictionary, attrs as CFDictionary)
         guard st == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(st)) }
     }
 

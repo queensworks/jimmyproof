@@ -72,37 +72,42 @@ def renderBootActionYaml : BootAction → String
 private def jpCheckNftScript : String :=
   "#!/usr/bin/env python3\n" ++
   "import json, subprocess, sys\n" ++
-  "r = json.loads(subprocess.check_output([\"nft\", \"-j\", \"list\", \"table\", \"inet\", \"jimmyproof\"]))[\"nftables\"]\n" ++
-  "ch = {x[\"chain\"][\"name\"]: x[\"chain\"] for x in r if \"chain\" in x}\n" ++
-  "for name, pol in ((\"input\", \"drop\"), (\"forward\", \"drop\"), (\"output\", \"accept\")):\n" ++
-  "    c = ch.get(name)\n" ++
-  "    if not c or c.get(\"type\") != \"filter\" or c.get(\"hook\") != name or c.get(\"policy\") != pol:\n" ++
-  "        sys.exit(1)\n" ++
-  "rules = {}\n" ++
-  "for x in r:\n" ++
-  "    if \"rule\" in x:\n" ++
-  "        rules.setdefault(x[\"rule\"][\"chain\"], []).append(x[\"rule\"].get(\"expr\", []))\n" ++
-  "def is_verdict(ex, v): return any(v in e for e in ex)\n" ++
-  "def matches(ex): return [e[\"match\"] for e in ex if \"match\" in e]\n" ++
-  "for ex in rules.get(\"input\", []):\n" ++
-  "    if is_verdict(ex, \"jump\") or is_verdict(ex, \"goto\"): sys.exit(1)\n" ++
-  "    if is_verdict(ex, \"accept\"):\n" ++
-  "        ms = matches(ex)\n" ++
-  "        ok_lo = len(ms) == 1 and ms[0] == {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"lo\"}\n" ++
-  "        ok_est = len(ms) == 1 and ms[0].get(\"op\") == \"in\" and ms[0].get(\"left\") == {\"ct\": {\"key\": \"state\"}} and set(ms[0].get(\"right\", [])) <= {\"established\", \"related\"}\n" ++
-  "        ok_vpn = len(ms) == 2 and {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"eth0\"} in ms and {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"udp\", \"field\": \"dport\"}}, \"right\": 443} in ms\n" ++
-  "        if not (ok_lo or ok_est or ok_vpn): sys.exit(1)\n" ++
-  "for ex in rules.get(\"forward\", []):\n" ++
-  "    if is_verdict(ex, \"jump\") or is_verdict(ex, \"goto\"): sys.exit(1)\n" ++
-  "    if is_verdict(ex, \"accept\"):\n" ++
-  "        ms = matches(ex)\n" ++
-  "        has_vpn = any(m.get(\"op\") == \"==\" and m.get(\"right\") == {\"prefix\": {\"addr\": \"10.66.0.0\", \"len\": 24}} for m in ms)\n" ++
-  "        has_if = any(m.get(\"left\") == {\"meta\": {\"key\": \"iifname\"}} and m.get(\"right\") in (\"eth0\", \"tun0\") for m in ms)\n" ++
-  "        if not (has_vpn and has_if): sys.exit(1)\n" ++
-  "out_r = rules.get(\"output\", [])\n" ++
-  "imds_m = {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"169.254.0.0\", \"len\": 16}}}\n" ++
-  "if not out_r or not is_verdict(out_r[0], \"drop\") or matches(out_r[0]) != [imds_m]:\n" ++
-  "    sys.exit(1)"
+  "def load(fam, tbl):\n" ++
+  "    r = json.loads(subprocess.check_output([\"nft\", \"-j\", \"list\", \"table\", fam, tbl]))[\"nftables\"]\n" ++
+  "    ch = {x[\"chain\"][\"name\"]: x[\"chain\"] for x in r if \"chain\" in x}\n" ++
+  "    rl = {}\n" ++
+  "    for x in r:\n" ++
+  "        if \"rule\" in x: rl.setdefault(x[\"rule\"][\"chain\"], []).append(x[\"rule\"].get(\"expr\", []))\n" ++
+  "    return ch, rl\n" ++
+  "ch, rl = load(\"inet\", \"jimmyproof\")\n" ++
+  "if set(ch) != {\"input\", \"forward\", \"output\"}: sys.exit(1)\n" ++
+  "for n, p in ((\"input\", \"drop\"), (\"forward\", \"drop\"), (\"output\", \"accept\")):\n" ++
+  "    c = ch[n]\n" ++
+  "    if c.get(\"type\") != \"filter\" or c.get(\"hook\") != n or c.get(\"policy\") != p: sys.exit(1)\n" ++
+  "ALLOWED_KEYS = {\"match\", \"drop\", \"accept\", \"mangle\"}\n" ++
+  "for exs in rl.values():\n" ++
+  "    for ex in exs:\n" ++
+  "        if any(len(e) != 1 or next(iter(e)) not in ALLOWED_KEYS for e in ex): sys.exit(1)\n" ++
+  "def m(op, l, r): return {\"match\": {\"op\": op, \"left\": l, \"right\": r}}\n" ++
+  "IIF = {\"meta\": {\"key\": \"iifname\"}}; OIF = {\"meta\": {\"key\": \"oifname\"}}\n" ++
+  "CTS = {\"ct\": {\"key\": \"state\"}}; IPD = {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}; IPS = {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}\n" ++
+  "VPN = {\"prefix\": {\"addr\": \"10.66.0.0\", \"len\": 24}}; IMDS = {\"prefix\": {\"addr\": \"169.254.0.0\", \"len\": 16}}\n" ++
+  "def is_est(e): return \"match\" in e and e[\"match\"].get(\"op\") == \"in\" and e[\"match\"].get(\"left\") == CTS and set(e[\"match\"].get(\"right\", [])) == {\"established\", \"related\"}\n" ++
+  "inp = rl.get(\"input\", [])\n" ++
+  "if len(inp) != 5 or inp[0] != [m(\"==\", IIF, \"lo\"), {\"accept\": None}] or inp[1] != [m(\"in\", CTS, \"invalid\"), {\"drop\": None}] or len(inp[2]) != 2 or not is_est(inp[2][0]) or inp[2][1] != {\"accept\": None} or inp[3] != [m(\"==\", IIF, \"eth0\"), m(\"==\", {\"payload\": {\"protocol\": \"udp\", \"field\": \"dport\"}}, 443), {\"accept\": None}] or inp[4] != [{\"drop\": None}]: sys.exit(1)\n" ++
+  "fwd = rl.get(\"forward\", [])\n" ++
+  "FORB = {(\"169.254.0.0\",16),(\"127.0.0.0\",8),(\"0.0.0.0\",8),(\"10.0.0.0\",8),(\"172.16.0.0\",12),(\"192.168.0.0\",16),(\"100.64.0.0\",10),(\"224.0.0.0\",4),(\"240.0.0.0\",4)}\n" ++
+  "def is_forb_drop(ex):\n" ++
+  "    if len(ex) != 3 or ex[0] != m(\"==\", IIF, \"tun0\") or ex[2] != {\"drop\": None} or \"match\" not in ex[1]: return False\n" ++
+  "    r = ex[1][\"match\"]\n" ++
+  "    if r.get(\"op\") != \"==\" or r.get(\"left\") != IPD or not isinstance(r.get(\"right\"), dict) or \"set\" not in r[\"right\"]: return False\n" ++
+  "    got = {(p[\"prefix\"][\"addr\"], p[\"prefix\"][\"len\"]) for p in r[\"right\"][\"set\"] if isinstance(p, dict) and \"prefix\" in p}\n" ++
+  "    return got == FORB\n" ++
+  "if len(fwd) != 7 or fwd[0] != [m(\"in\", CTS, \"invalid\"), {\"drop\": None}] or not is_forb_drop(fwd[1]) or fwd[2] != [m(\"==\", IIF, \"tun0\"), m(\"==\", OIF, \"tun0\"), {\"drop\": None}] or any(\"accept\" in e for e in fwd[3]) or len(fwd[4]) != 5 or fwd[4][0] != m(\"==\", IIF, \"eth0\") or fwd[4][1] != m(\"==\", OIF, \"tun0\") or not is_est(fwd[4][2]) or fwd[4][3] != m(\"==\", IPD, VPN) or fwd[4][4] != {\"accept\": None} or fwd[5] != [m(\"==\", IIF, \"tun0\"), m(\"==\", OIF, \"eth0\"), m(\"==\", IPS, VPN), {\"accept\": None}] or fwd[6] != [{\"drop\": None}]: sys.exit(1)\n" ++
+  "if rl.get(\"output\", []) != [[m(\"==\", IPD, IMDS), {\"drop\": None}]]: sys.exit(1)\n" ++
+  "nch, nrl = load(\"ip\", \"jimmyproof_nat\")\n" ++
+  "pc = nch.get(\"postrouting\")\n" ++
+  "if set(nch) != {\"postrouting\"} or not pc or pc.get(\"type\") != \"nat\" or pc.get(\"hook\") != \"postrouting\" or nrl.get(\"postrouting\", []) != [[m(\"==\", IPS, VPN), m(\"==\", OIF, \"eth0\"), {\"masquerade\": None}]]: sys.exit(1)"
 
 def renderCloudInitBody (url sha512 nftConf serverJson : String) : String :=
   let plan := sealedBootPlan nftConf url sha512

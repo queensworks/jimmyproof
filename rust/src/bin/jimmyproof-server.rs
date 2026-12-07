@@ -37,7 +37,7 @@ async fn main() -> Result<()> {
         bail!("sealed server requires exactly 1 peer per enrollment secret (got {})", cfg.peers.len());
     }
     let p = &cfg.peers[0];
-    let cert_ok = p.p384_cert_sha512_hex.len() == 128 && p.p384_cert_sha512_hex.bytes().all(|b| b.is_ascii_hexdigit());
+    let cert_ok = jimmyproof::verified_core::is_valid_sha512_hex(&p.p384_cert_sha512_hex);
     let pk_ok = validate_mldsa87_pubkey_hex(&p.mldsa87_pub_hex).is_ok();
     if p.name.is_empty() || p.name.len() > MAX_PEER_NAME_LEN || !is_valid_peer_ip(p.vpn_ip) || !cert_ok || !pk_ok {
         bail!("invalid peer config: {} / {}", p.name, p.vpn_ip);
