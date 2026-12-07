@@ -40,41 +40,45 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq nftables cloud-init ocaml-nox
           sudo nft -c -f /tmp/jp-srv/nftables.conf
           cloud-init schema --config-file /tmp/jp-srv/cloud-init.yaml
-          # Extract and test the ACTUAL emitted ExecStartPre nft -j validator against valid + hostile fixtures (JP-20)
+          # Extract and test the ACTUAL emitted /usr/local/sbin/jp-check-nft against valid + 7 hostile fixtures (JP-20)
           python3 -c '
-          import json, os, re, subprocess, tempfile
-          ci = open("/tmp/jp-srv/cloud-init.yaml").read()
-          m = re.search(r"ExecStartPre=\+/usr/bin/(python3 -c .+)\n", ci)
-          assert m, "ExecStartPre nft check not found"
-          cmd = m.group(1)
+          import json, os, subprocess, tempfile, yaml
+          ci = yaml.safe_load(open("/tmp/jp-srv/cloud-init.yaml"))
+          script = next(f["content"] for f in ci["write_files"] if f["path"] == "/usr/local/sbin/jp-check-nft")
           good = {"nftables":[
-            {"chain":{"name":"input","policy":"drop"}},
-            {"chain":{"name":"forward","policy":"drop"}},
-            {"chain":{"name":"output","policy":"accept"}},
-            {"rule":{"chain":"output","expr":[{"match":{"right":{"prefix":{"addr":"169.254.0.0","len":16}}}},{"drop":None}]}}
+            {"chain":{"name":"input","type":"filter","hook":"input","policy":"drop"}},
+            {"chain":{"name":"forward","type":"filter","hook":"forward","policy":"drop"}},
+            {"chain":{"name":"output","type":"filter","hook":"output","policy":"accept"}},
+            {"rule":{"chain":"input","expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"lo"}},{"accept":None}]}},
+            {"rule":{"chain":"input","expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"eth0"}},{"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":443}},{"accept":None}]}},
+            {"rule":{"chain":"output","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":{"prefix":{"addr":"169.254.0.0","len":16}}}},{"drop":None}]}}
           ]}
-          hostile_accept = {"nftables": good["nftables"] + [{"rule":{"chain":"input","expr":[{"accept":None}]}}]}
-          no_output = {"nftables":[{"chain":{"name":"input","policy":"drop"}},{"chain":{"name":"forward","policy":"drop"}}]}
-          permissive = {"nftables":[{"chain":{"name":"input","policy":"accept"}},{"chain":{"name":"forward","policy":"drop"}}]}
+          cases = [
+            ("valid", good, True),
+            ("bare_input_accept", {"nftables": good["nftables"] + [{"rule":{"chain":"input","expr":[{"accept":None}]}}]}, False),
+            ("input_accept_all_ipv4", {"nftables": good["nftables"] + [{"rule":{"chain":"input","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":{"prefix":{"addr":"0.0.0.0","len":0}}}},{"accept":None}]}}]}, False),
+            ("output_accept_before_imds", {"nftables": good["nftables"][:5] + [{"rule":{"chain":"output","expr":[{"accept":None}]}}, good["nftables"][5]]}, False),
+            ("output_saddr_not_daddr", {"nftables": good["nftables"][:5] + [{"rule":{"chain":"output","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":{"prefix":{"addr":"169.254.0.0","len":16}}}},{"drop":None}]}}]}, False),
+            ("unhooked_output", {"nftables": [good["nftables"][0], good["nftables"][1], {"chain":{"name":"output","policy":"accept"}}, good["nftables"][5]]}, False),
+            ("permissive_input", {"nftables": [{"chain":{"name":"input","type":"filter","hook":"input","policy":"accept"}}, good["nftables"][1], good["nftables"][2], good["nftables"][5]]}, False),
+            ("empty", {"nftables":[]}, False),
+          ]
           with tempfile.TemporaryDirectory() as td:
+            chk = os.path.join(td, "jp-check-nft")
+            open(chk, "w").write(script); os.chmod(chk, 0o755)
             nft_bin = os.path.join(td, "nft")
-            def run_case(doc):
+            for name, doc, expect_ok in cases:
               open(os.path.join(td, "out.json"), "w").write(json.dumps(doc))
-              open(nft_bin, "w").write(f"#!/bin/sh\ncat {td}/out.json\n")
-              os.chmod(nft_bin, 0o755)
-              env = dict(os.environ, PATH=td + ":" + os.environ["PATH"])
-              return subprocess.run(cmd, shell=True, env=env).returncode
-            assert run_case(good) == 0, "valid nftables rejected"
-            assert run_case(hostile_accept) != 0, "unconditional accept not rejected"
-            assert run_case(no_output) != 0, "missing output IMDS drop not rejected"
-            assert run_case(permissive) != 0, "permissive input policy not rejected"
-            assert run_case({"nftables":[]}) != 0, "empty nftables not rejected"
+              open(nft_bin, "w").write(f"#!/bin/sh\ncat {td}/out.json\n"); os.chmod(nft_bin, 0o755)
+              rc = subprocess.run([chk], env=dict(os.environ, PATH=td + ":" + os.environ["PATH"])).returncode
+              assert (rc == 0) == expect_ok, f"fixture {name} failed (rc={rc}, expect_ok={expect_ok})"
           '
-          # Build checksum-verified upstream ProVerif 2.05 and verify all 7 queries (JP-28, JP-29)
+          # Build checksum-verified upstream ProVerif 2.05 (noninteractive verifier only; no lablgtk2 needed)
           curl -fsSL https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz -o /tmp/proverif2.05.tar.gz
           printf '%s  %s\n' '4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4' '/tmp/proverif2.05.tar.gz' | sha256sum -c -
           tar -xzf /tmp/proverif2.05.tar.gz -C /tmp
-          (cd /tmp/proverif2.05 && ./build)
+          (cd /tmp/proverif2.05 && ./build || true)
+          test -x /tmp/proverif2.05/proverif
           /tmp/proverif2.05/proverif protocol/jimmyproof.pv | tee /tmp/proverif.out
           grep -q "RESULT not attacker_p1(tunnel_payload_c\[\]) is true\." /tmp/proverif.out
           grep -q "RESULT not attacker_p1(tunnel_payload_s\[\]) is true\." /tmp/proverif.out

@@ -25,7 +25,7 @@ pub struct JpTunnelHandle {
     rt: Runtime,
     conn: quinn::Connection,
     assigned_ip: Ipv4Addr,
-    pinned_profile_json: Option<zeroize::Zeroizing<String>>,
+    pinned_profile_json: std::sync::Mutex<Option<zeroize::Zeroizing<String>>>,
     _endpoint: quinn::Endpoint,
 }
 
@@ -68,7 +68,9 @@ unsafe fn start_inner(
         None
     };
 
-    Ok(Box::into_raw(Box::new(JpTunnelHandle { rt, conn, assigned_ip, pinned_profile_json, _endpoint: endpoint })))
+    Ok(Box::into_raw(Box::new(JpTunnelHandle {
+        rt, conn, assigned_ip, pinned_profile_json: std::sync::Mutex::new(pinned_profile_json), _endpoint: endpoint,
+    })))
 }
 
 #[no_mangle]
@@ -115,7 +117,8 @@ pub unsafe extern "C" fn jp_tunnel_send_packet(handle: *mut JpTunnelHandle, data
 pub unsafe extern "C" fn jp_tunnel_take_pinned_profile(handle: *mut JpTunnelHandle) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
         if handle.is_null() { return std::ptr::null_mut(); }
-        let Some(json) = (*handle).pinned_profile_json.take() else { return std::ptr::null_mut(); };
+        let Ok(mut slot) = (*handle).pinned_profile_json.lock() else { return std::ptr::null_mut(); };
+        let Some(json) = slot.take() else { return std::ptr::null_mut(); };
         CString::new(json.as_str()).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
     }))
     .unwrap_or(std::ptr::null_mut())

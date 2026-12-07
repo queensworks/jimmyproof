@@ -38,7 +38,6 @@ const ALLOWED_OUTER_SCHEMES: &[SignatureScheme] = &[
 ];
 
 pub fn sha512_bytes(data: &[u8]) -> [u8; 64] { Sha512::digest(data).into() }
-pub fn sha512_hex(data: &[u8]) -> String { hex::encode(sha512_bytes(data)) }
 
 fn decode_hex<const N: usize>(h: &str, label: &str) -> Result<[u8; N]> {
     let raw = Zeroizing::new(hex::decode(h)?);
@@ -239,7 +238,7 @@ pub fn build_server_tls(cert_pem: &str, key_pem: &str, allowed_hex: &[String]) -
 
 /// Verifies the server's TLS 1.3 handshake signature strictly under CNSA 2.0 outer schemes (P-384/P-521);
 /// identity of the boot-generated server cert is authenticated via the inner HMAC-SHA-512 enrollment proof
-/// bound to `peer_cert_sha512(conn)` and the TLS 1.3 exporter channel binding before any packet is accepted.
+/// bound to the outer cert SHA-512 and the TLS 1.3 exporter channel binding before any packet is accepted.
 #[derive(Debug)]
 struct EphemeralServerCertVerifier { provider: Arc<CryptoProvider> }
 

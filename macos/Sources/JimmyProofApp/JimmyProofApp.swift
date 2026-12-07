@@ -44,7 +44,7 @@ final class VPNViewModel: ObservableObject {
         _ = NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.syncCurrentManagerStatus() }
         }
-        log.info("JimmyProofApp init: configured=\(self.isConfigured) activeBox=\(self.activeBox?.dropletId ?? 0) pendingBox=\(self.pendingBox != nil)")
+        log.info("JimmyProofApp init: configured=\(self.isConfigured) activeBox=\(self.activeBox != nil) pendingBox=\(self.pendingBox != nil)")
         Task { @MainActor in await self.loadManagerOnce() }
     }
 
@@ -180,7 +180,7 @@ final class VPNViewModel: ObservableObject {
                     self?.pendingBox = pending
                 }
                 let spinSec = Int(Date().timeIntervalSince(spinStart))
-                log.info("connectOrSpinUp: Droplet \(box.dropletId) active at \(box.publicIpv4, privacy: .private) (fw=\(box.firewallId, privacy: .private)) in \(spinSec)s")
+                log.info("connectOrSpinUp: Droplet \(box.dropletId, privacy: .private) active at \(box.publicIpv4, privacy: .private) (fw=\(box.firewallId, privacy: .private)) in \(spinSec)s")
                 let boxData = try JSONEncoder().encode(box)
                 try KeychainStore.save(String(decoding: boxData, as: UTF8.self), for: .activeBoxJson)
                 activeBox = box; freshlyCreated = true
@@ -212,7 +212,7 @@ final class VPNViewModel: ObservableObject {
                 }
             } else {
                 statusText = "3/3 · MLKEM1024 + ML-DSA-87 handshake…"
-                log.info("Reconnecting to warm box \(box.dropletId) at \(box.publicIpv4, privacy: .private)")
+                log.info("Reconnecting to warm box \(box.dropletId, privacy: .private) at \(box.publicIpv4, privacy: .private)")
                 try await startTunnel(box)
             }
         } catch {
@@ -231,7 +231,7 @@ final class VPNViewModel: ObservableObject {
 
     func disconnectAndDestroy() async {
         isBusy = true; errorMessage = nil; statusText = "Revoking identity & burning box…"
-        log.info("disconnectAndDestroy: starting burn (activeBox=\(self.activeBox?.dropletId ?? 0), pendingBox=\(self.pendingBox != nil))")
+        log.info("disconnectAndDestroy: starting burn (activeBox=\(self.activeBox != nil), pendingBox=\(self.pendingBox != nil))")
         do {
             // 1. Revoke local identity & disable VPN manager FIRST so the old profile can never reconnect (JP-16)
             try KeychainStore.delete(for: .clientProfileJson)

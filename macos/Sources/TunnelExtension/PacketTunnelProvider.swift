@@ -69,23 +69,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                         return
                     }
 
-                    // JP-26: Persist pinned server boot keys after first enrollment so reconnects reject replacement keys.
-                    if let pinnedPtr = jp_tunnel_take_pinned_profile(handle) {
-                        defer { jp_free_string(pinnedPtr) }
-                        let pinnedJson = String(cString: pinnedPtr)
-                        do {
-                            try KeychainStore.save(pinnedJson, for: .clientProfileJson)
-                        } catch {
-                            self.log.error("Failed to persist pinned server keys: \(error.localizedDescription, privacy: .private)")
-                        }
-                    }
-
-                    let stillStarting = self.lock.withLock { () -> Bool in
-                        guard self.state == .starting && self.startGeneration == gen else { return false }
-                        self.tunnelHandle = handle
-                        self.state = .running
-                        return true
-                    }
+                    let stillStarting = self.lock.withLock { self.state == .starting && self.startGeneration == gen }
                     guard stillStarting else {
                         jp_tunnel_stop(handle)
                         self.lock.withLock { if self.state == .failed && self.startGeneration == gen { self.state = .idle } }
@@ -93,8 +77,37 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                         return
                     }
 
+                    // JP-26 & JP-31: Persist pinned server boot keys ONLY if this generation is still active AND
+                    // the unpinned profile in Keychain has not been burned or replaced; fail closed on any write error.
+                    if let pinnedPtr = jp_tunnel_take_pinned_profile(handle) {
+                        defer { jp_free_string(pinnedPtr) }
+                        let pinnedJson = String(cString: pinnedPtr)
+                        do {
+                            try KeychainStore.updateIfMatching(expected: template, replacement: pinnedJson, for: .clientProfileJson)
+                        } catch {
+                            self.log.error("Refusing unpinned session; pin persistence failed: \(error.localizedDescription, privacy: .private)")
+                            jp_tunnel_stop(handle)
+                            self.lock.withLock { if self.startGeneration == gen { self.state = .idle } }
+                            completionHandler(self.err(6, "Failed to persist pinned server keys: \(error.localizedDescription)"))
+                            return
+                        }
+                    }
+
+                    let committed = self.lock.withLock { () -> Bool in
+                        guard self.state == .starting && self.startGeneration == gen else { return false }
+                        self.tunnelHandle = handle
+                        self.state = .running
+                        return true
+                    }
+                    guard committed else {
+                        jp_tunnel_stop(handle)
+                        self.lock.withLock { if self.state == .failed && self.startGeneration == gen { self.state = .idle } }
+                        completionHandler(self.err(4, "Tunnel stopped during pin persistence"))
+                        return
+                    }
+
                     let assignedIp = "\(resolvedIp[0]).\(resolvedIp[1]).\(resolvedIp[2]).\(resolvedIp[3])"
-                    self.log.info("JimmyProof authenticated (MLKEM1024 + ML-DSA-87), IP: \(assignedIp, privacy: .public), MTU: \(resolvedMtu)")
+                    self.log.info("JimmyProof authenticated (MLKEM1024 + ML-DSA-87), IP: \(assignedIp, privacy: .private), MTU: \(resolvedMtu)")
 
                     let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remoteIp)
                     settings.mtu = NSNumber(value: resolvedMtu)

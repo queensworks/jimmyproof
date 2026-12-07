@@ -77,7 +77,7 @@ pub async fn client_authenticate(conn: &Connection, cfg: &ClientConfig, mldsa: &
     // JP-26: If already enrolled, strictly require continuity with the pinned boot-generated server keys!
     if let (Some(pin_cert), Some(pin_pk)) = (&cfg.pinned_server_cert_sha512_hex, &cfg.pinned_server_mldsa87_pub_hex) {
         if !srv_cert_hex.eq_ignore_ascii_case(pin_cert) || !srv_mldsa_hex.eq_ignore_ascii_case(pin_pk) {
-            bail!("server key continuity violation: presented boot keys do not match pinned deployment server");
+            bail!("server key continuity violation (server restarted or replaced — Burn Box and redeploy)");
         }
     } else if cfg.pinned_server_cert_sha512_hex.is_some() || cfg.pinned_server_mldsa87_pub_hex.is_some() {
         bail!("incomplete server key pin state");

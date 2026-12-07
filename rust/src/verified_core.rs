@@ -58,6 +58,42 @@ write_files:
     content: |2
 "####;
 const CLOUD_INIT_P1: &str = r####"
+  - path: /usr/local/sbin/jp-check-nft
+    permissions: '0500'
+    content: |
+      #!/usr/bin/env python3
+      import json, subprocess, sys
+      r = json.loads(subprocess.check_output(["nft", "-j", "list", "table", "inet", "jimmyproof"]))["nftables"]
+      ch = {x["chain"]["name"]: x["chain"] for x in r if "chain" in x}
+      for name, pol in (("input", "drop"), ("forward", "drop"), ("output", "accept")):
+          c = ch.get(name)
+          if not c or c.get("type") != "filter" or c.get("hook") != name or c.get("policy") != pol:
+              sys.exit(1)
+      rules = {}
+      for x in r:
+          if "rule" in x:
+              rules.setdefault(x["rule"]["chain"], []).append(x["rule"].get("expr", []))
+      def is_verdict(ex, v): return any(v in e for e in ex)
+      def matches(ex): return [e["match"] for e in ex if "match" in e]
+      for ex in rules.get("input", []):
+          if is_verdict(ex, "jump") or is_verdict(ex, "goto"): sys.exit(1)
+          if is_verdict(ex, "accept"):
+              ms = matches(ex)
+              ok_lo = len(ms) == 1 and ms[0] == {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "lo"}
+              ok_est = len(ms) == 1 and ms[0].get("op") == "in" and ms[0].get("left") == {"ct": {"key": "state"}} and set(ms[0].get("right", [])) <= {"established", "related"}
+              ok_vpn = len(ms) == 2 and {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "eth0"} in ms and {"op": "==", "left": {"payload": {"protocol": "udp", "field": "dport"}}, "right": 443} in ms
+              if not (ok_lo or ok_est or ok_vpn): sys.exit(1)
+      for ex in rules.get("forward", []):
+          if is_verdict(ex, "jump") or is_verdict(ex, "goto"): sys.exit(1)
+          if is_verdict(ex, "accept"):
+              ms = matches(ex)
+              has_vpn = any(m.get("op") == "==" and m.get("right") == {"prefix": {"addr": "10.66.0.0", "len": 24}} for m in ms)
+              has_if = any(m.get("left") == {"meta": {"key": "iifname"}} and m.get("right") in ("eth0", "tun0") for m in ms)
+              if not (has_vpn and has_if): sys.exit(1)
+      out_r = rules.get("output", [])
+      imds_m = {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": {"prefix": {"addr": "169.254.0.0", "len": 16}}}
+      if not out_r or not is_verdict(out_r[0], "drop") or matches(out_r[0]) != [imds_m]:
+          sys.exit(1)
   - path: /etc/systemd/system/jimmyproof-server.service
     permissions: '0644'
     content: |
@@ -67,7 +103,7 @@ const CLOUD_INIT_P1: &str = r####"
       [Service]
       DynamicUser=yes
       LoadCredential=server.json:/etc/jimmyproof/server.json
-      ExecStartPre=+/usr/bin/python3 -c 'import json,subprocess,sys; r=json.loads(subprocess.check_output(["nft","-j","list","table","inet","jimmyproof"]))["nftables"]; ch={x["chain"]["name"]:x["chain"].get("policy") for x in r if "chain" in x}; rules=[x["rule"] for x in r if "rule" in x]; bad=any(u.get("chain") in ("input","forward") and any("accept" in e for e in u.get("expr",[])) and not any("match" in e for e in u.get("expr",[])) for u in rules); imds=any(u.get("chain")=="output" and any("drop" in e for e in u.get("expr",[])) and "169.254.0.0" in json.dumps(u.get("expr",[])) for u in rules); sys.exit(0 if ch.get("input")=="drop" and ch.get("forward")=="drop" and "output" in ch and not bad and imds else 1)'
+      ExecStartPre=+/usr/local/sbin/jp-check-nft
       ExecStartPre=+/usr/bin/sha512sum -c /etc/jimmyproof/server.sha512
       ExecStart=/usr/local/bin/jimmyproof-server %d/server.json
       Restart=always
@@ -138,7 +174,8 @@ bootcmd:
       NFTEOF
       chmod 0600 /etc/nftables.conf
       nft -f /etc/nftables.conf
-      python3 -c 'import json,subprocess,sys; r=json.loads(subprocess.check_output(["nft","-j","list","table","inet","jimmyproof"]))["nftables"]; ch={x["chain"]["name"]:x["chain"].get("policy") for x in r if "chain" in x}; rules=[x["rule"] for x in r if "rule" in x]; bad=any(u.get("chain") in ("input","forward") and any("accept" in e for e in u.get("expr",[])) and not any("match" in e for e in u.get("expr",[])) for u in rules); imds=any(u.get("chain")=="output" and any("drop" in e for e in u.get("expr",[])) and "169.254.0.0" in json.dumps(u.get("expr",[])) for u in rules); sys.exit(0 if ch.get("input")=="drop" and ch.get("forward")=="drop" and "output" in ch and not bad and imds else 1)'
+      nft list chain inet jimmyproof input | grep -q 'policy drop'
+      nft list chain inet jimmyproof forward | grep -q 'policy drop'
       systemctl enable --now nftables
       cat <<'SYSEOF' > /etc/sysctl.d/99-jimmyproof.conf
       net.ipv4.ip_forward = 1
@@ -154,7 +191,7 @@ runcmd:
     - -c
     - |
       umask 077
-      python3 -c 'import json,subprocess,sys; r=json.loads(subprocess.check_output(["nft","-j","list","table","inet","jimmyproof"]))["nftables"]; ch={x["chain"]["name"]:x["chain"].get("policy") for x in r if "chain" in x}; rules=[x["rule"] for x in r if "rule" in x]; bad=any(u.get("chain") in ("input","forward") and any("accept" in e for e in u.get("expr",[])) and not any("match" in e for e in u.get("expr",[])) for u in rules); imds=any(u.get("chain")=="output" and any("drop" in e for e in u.get("expr",[])) and "169.254.0.0" in json.dumps(u.get("expr",[])) for u in rules); sys.exit(0 if ch.get("input")=="drop" and ch.get("forward")=="drop" and "output" in ch and not bad and imds else 1)'
+      /usr/local/sbin/jp-check-nft
       tmp=$(mktemp /usr/local/bin/.jimmyproof-server.XXXXXX)
       trap 'rm -f "$tmp"' EXIT
       curl -fsSL --retry 5 --retry-all-errors --proto '=https' --tlsv1.3 -o "$tmp" '"####;

@@ -1,6 +1,6 @@
 //! Thin Linux `tun0` <-> QUIC server shell driven entirely by Lean-generated `verified_core`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,25 +36,20 @@ async fn main() -> Result<()> {
     if cfg.peers.len() != 1 {
         bail!("sealed server requires exactly 1 peer per enrollment secret (got {})", cfg.peers.len());
     }
-    let (mut names, mut ips, mut certs, mut pks) = (HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new());
-    for p in &cfg.peers {
-        let cert_ok = hex::decode(&p.p384_cert_sha512_hex).map(|b| b.len() == 64).unwrap_or(false);
-        let pk_ok = validate_mldsa87_pubkey_hex(&p.mldsa87_pub_hex).is_ok();
-        if p.name.is_empty() || p.name.len() > MAX_PEER_NAME_LEN
-            || !is_valid_peer_ip(p.vpn_ip)
-            || !names.insert(&p.name)
-            || !ips.insert(p.vpn_ip)
-            || !cert_ok || !certs.insert(p.p384_cert_sha512_hex.to_ascii_lowercase())
-            || !pk_ok || !pks.insert(p.mldsa87_pub_hex.to_ascii_lowercase())
-        {
-            bail!("invalid or duplicate peer config: {} / {}", p.name, p.vpn_ip);
-        }
+    let p = &cfg.peers[0];
+    let cert_ok = p.p384_cert_sha512_hex.len() == 128 && p.p384_cert_sha512_hex.bytes().all(|b| b.is_ascii_hexdigit());
+    let pk_ok = validate_mldsa87_pubkey_hex(&p.mldsa87_pub_hex).is_ok();
+    if p.name.is_empty() || p.name.len() > MAX_PEER_NAME_LEN || !is_valid_peer_ip(p.vpn_ip) || !cert_ok || !pk_ok {
+        bail!("invalid peer config: {} / {}", p.name, p.vpn_ip);
     }
 
-    if hex::decode(&cfg.enrollment_secret_hex).map(|b| b.len() != ENROLL_SECRET_LEN).unwrap_or(true) {
+    if cfg.enrollment_secret_hex.len() != ENROLL_SECRET_LEN * 2
+        || !cfg.enrollment_secret_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         bail!("invalid enrollment_secret_hex (expected {} hex chars)", ENROLL_SECRET_LEN * 2);
     }
     let keys = Arc::new(ServerRuntimeKeys::generate_ephemeral()?);
+    let peers: Arc<[jimmyproof::PeerConfig]> = Arc::from(cfg.peers.clone());
     let secret = Arc::new(zeroize::Zeroizing::new(cfg.enrollment_secret_hex.clone()));
     let ep = Endpoint::server(build_quic_server_config(&cfg, &keys)?, listen)?;
     info!(%listen, peers = cfg.peers.len(), mtu = cfg.mtu, "JimmyProof sealed server listening (boot-generated RAM keys)");
@@ -75,7 +70,7 @@ async fn main() -> Result<()> {
         if !inc.remote_address_validated() { let _ = inc.retry(); continue; }
         let Ok(hs_p) = hs_lim.clone().try_acquire_owned() else { continue; };
         let (peers, keys, secret, table, tx, mtu, al) = (
-            cfg.peers.clone(), keys.clone(), secret.clone(),
+            peers.clone(), keys.clone(), secret.clone(),
             table.clone(), tun_tx.clone(), cfg.mtu, auth_lim.clone(),
         );
         tokio::spawn(async move {

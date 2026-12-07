@@ -52,6 +52,17 @@ public enum KeychainStore {
         guard st == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(st)) }
     }
 
+    /// Atomically updates an existing item ONLY if it still exists and equals `expected` (never creates a new item).
+    /// Prevents a stale handshake from resurrecting a burned profile or overwriting a newer deployment (JP-26 / JP-31).
+    public static func updateIfMatching(expected: String, replacement: String, for key: Key) throws {
+        guard let current = try loadStrict(for: key), current == expected else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(errSecItemNotFound),
+                          userInfo: [NSLocalizedDescriptionKey: "Client profile was revoked or replaced during handshake"])
+        }
+        let st = SecItemUpdate(baseQuery(key) as CFDictionary, [kSecValueData as String: Data(replacement.utf8)] as CFDictionary)
+        guard st == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(st)) }
+    }
+
     public static func loadStrict(for key: Key) throws -> String? {
         var q = baseQuery(key)
         q[kSecReturnData as String] = true
