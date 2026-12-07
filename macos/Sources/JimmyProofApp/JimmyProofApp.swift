@@ -23,6 +23,7 @@ final class VPNViewModel: ObservableObject {
     @Published var errorMessage: String?
 
     let regions = ["nyc3", "sfo3", "ams3", "fra1", "lon1", "sgp1"]
+    private var vpnManager: NETunnelProviderManager?
 
     var isConfigured: Bool {
         !doApiTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
@@ -44,18 +45,23 @@ final class VPNViewModel: ObservableObject {
             catch { storageBlocked = true; errorMessage = "Corrupt pending box record; refusing new deployment: \(error.localizedDescription)" }
         }
         _ = NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in await self?.refreshTunnelStatus() }
+            Task { @MainActor in self?.syncCurrentManagerStatus() }
         }
-        Task { @MainActor in await self.refreshTunnelStatus() }
+        Task { @MainActor in await self.loadManagerOnce() }
     }
 
-    private func refreshTunnelStatus() async {
-        guard let mgr = (try? await NETunnelProviderManager.loadAllFromPreferences())?.first else {
+    private func loadManagerOnce() async {
+        vpnManager = (try? await NETunnelProviderManager.loadAllFromPreferences())?.first
+        syncCurrentManagerStatus()
+    }
+
+    private func syncCurrentManagerStatus() {
+        guard let conn = vpnManager?.connection else {
             isConnected = false
-            statusText = activeBox == nil ? "Unbolted · No Box" : "Status Unknown · Disconnected"
+            statusText = activeBox == nil ? "Unbolted · No Box" : "Box Warm · Disconnected"
             return
         }
-        syncStatus(mgr.connection.status, conn: mgr.connection)
+        syncStatus(conn.status, conn: conn)
     }
 
     private func syncStatus(_ status: NEVPNStatus, conn: NEVPNConnection) {
@@ -235,6 +241,7 @@ final class VPNViewModel: ObservableObject {
         mgr.isEnabled = true
         try await mgr.saveToPreferences()
         try await mgr.loadFromPreferences()
+        vpnManager = mgr
         try mgr.connection.startVPNTunnel()
     }
 }
