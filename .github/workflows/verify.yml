@@ -101,7 +101,8 @@ jobs:
               assert (rc == 0) == expect_ok, f"fixture {name} failed (rc={rc}, expect_ok={expect_ok})"
           '
           # Build checksum-verified upstream ProVerif 2.05 (explicit -nointeract; propagates failures)
-          curl -fsSL https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz -o /tmp/proverif2.05.tar.gz
+          curl -fsSL --retry 3 --retry-all-errors https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz -o /tmp/proverif2.05.tar.gz \
+            || curl -fsSL --retry 3 --retry-all-errors https://opam.ocaml.org/cache/sha256/48/4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4 -o /tmp/proverif2.05.tar.gz
           printf '%s  %s\n' '4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4' '/tmp/proverif2.05.tar.gz' | sha256sum -c -
           tar -xzf /tmp/proverif2.05.tar.gz -C /tmp
           (cd /tmp/proverif2.05 && ./build -nointeract)
