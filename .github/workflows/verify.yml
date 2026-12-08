@@ -37,7 +37,7 @@ jobs:
           .lake/build/bin/jimmyproofc emit-server \
             https://github.com/queensworks/jimmyproof/releases/download/v0.2.0/jimmyproof-server \
             $(printf '0%.0s' {1..128}) /tmp/dummy-server.json /tmp/jp-srv
-          sudo apt-get update -qq && sudo apt-get install -y -qq nftables cloud-init ocaml-nox
+          sudo apt-get update -qq && sudo apt-get install -y -qq nftables cloud-init ocaml
           sudo nft -c -f /tmp/jp-srv/nftables.conf
           cloud-init schema --config-file /tmp/jp-srv/cloud-init.yaml
           # Extract and test the ACTUAL emitted /usr/local/sbin/jp-check-nft against canonical + 11 hostile fixtures (JP-20)
