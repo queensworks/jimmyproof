@@ -62,7 +62,7 @@ jobs:
             {"rule":{"chain":"forward","expr":[m("in",CTS,"invalid"),{"drop":None}]}},
             {"rule":{"chain":"forward","expr":[m("==",IIF,"tun0"),m("==",IPD,FORB),{"drop":None}]}},
             {"rule":{"chain":"forward","expr":[m("==",IIF,"tun0"),m("==",OIF,"tun0"),{"drop":None}]}},
-            {"rule":{"chain":"forward","expr":[{"mangle":{"key":"mss","value":1112}}]}},
+            {"rule":{"chain":"forward","expr":[{"mangle":{"key":{"tcp option":{"name":"maxseg","field":"size"}},"value":1112}}]}},
             {"rule":{"chain":"forward","expr":[m("==",IIF,"eth0"),m("==",OIF,"tun0"),m("in",CTS,["established","related"]),m("==",IPD,VPN),{"accept":None}]}},
             {"rule":{"chain":"forward","expr":[m("==",IIF,"tun0"),m("==",OIF,"eth0"),m("==",IPS,VPN),{"accept":None}]}},
             {"rule":{"chain":"forward","expr":[{"drop":None}]}},
@@ -86,11 +86,16 @@ jobs:
             ("output_accept_first", mut(lambda n: n.insert(15, {"rule":{"chain":"output","expr":[{"accept":None}]}})), good_nat, False),
             ("output_saddr", mut(lambda n: n[15]["rule"]["expr"][0]["match"].__setitem__("left", IPS)), good_nat, False),
             ("unhooked_output", mut(lambda n: n[2]["chain"].pop("hook")), good_nat, False),
+            ("fwd_mangle_imds", mut(lambda n: n[11]["rule"]["expr"].__setitem__(0, {"mangle":{"key":IPD,"value":"169.254.169.254"}})), good_nat, False),
             ("missing_nat", good_inet, {"nftables":[]}, False),
           ]
           with tempfile.TemporaryDirectory() as td:
             chk = os.path.join(td, "jp-check-nft")
             open(chk, "w").write(script); os.chmod(chk, 0o755)
+            # 1. REAL Ubuntu 24.04 kernel test: load generated nftables.conf in an isolated network namespace and run jp-check-nft!
+            real_rc = subprocess.run(["sudo", "unshare", "-n", "sh", "-eu", "-c", f"nft -f /tmp/jp-srv/nftables.conf && {chk}"]).returncode
+            assert real_rc == 0, f"REAL KERNEL nft -j check failed (rc={real_rc})"
+            # 2. Hostile + valid fixture tests
             nft_bin = os.path.join(td, "nft")
             for name, inet_doc, nat_doc, expect_ok in cases:
               open(os.path.join(td, "inet.json"), "w").write(json.dumps(inet_doc))

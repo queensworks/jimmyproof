@@ -62,7 +62,7 @@ const CLOUD_INIT_P1: &str = r####"
     permissions: '0500'
     content: |
       #!/usr/bin/env python3
-      import json, subprocess, sys
+      import ipaddress, json, subprocess, sys
       def load(fam, tbl):
           r = json.loads(subprocess.check_output(["nft", "-j", "list", "table", fam, tbl]))["nftables"]
           ch = {x["chain"]["name"]: x["chain"] for x in r if "chain" in x}
@@ -75,30 +75,49 @@ const CLOUD_INIT_P1: &str = r####"
       for n, p in (("input", "drop"), ("forward", "drop"), ("output", "accept")):
           c = ch[n]
           if c.get("type") != "filter" or c.get("hook") != n or c.get("policy") != p: sys.exit(1)
-      ALLOWED_KEYS = {"match", "drop", "accept", "mangle"}
-      for exs in rl.values():
-          for ex in exs:
-              if any(len(e) != 1 or next(iter(e)) not in ALLOWED_KEYS for e in ex): sys.exit(1)
+      def strip_implicit(ex):
+          out = []
+          for e in ex:
+              if len(e) != 1: sys.exit(1)
+              k = next(iter(e))
+              if k not in ("match", "drop", "accept", "mangle", "masquerade"): sys.exit(1)
+              if k == "match" and e["match"].get("op") == "==" and e["match"].get("left") in ({"meta": {"key": "nfproto"}}, {"meta": {"key": "l4proto"}}):
+                  continue
+              out.append(e)
+          return out
       def m(op, l, r): return {"match": {"op": op, "left": l, "right": r}}
       IIF = {"meta": {"key": "iifname"}}; OIF = {"meta": {"key": "oifname"}}
       CTS = {"ct": {"key": "state"}}; IPD = {"payload": {"protocol": "ip", "field": "daddr"}}; IPS = {"payload": {"protocol": "ip", "field": "saddr"}}
       VPN = {"prefix": {"addr": "10.66.0.0", "len": 24}}; IMDS = {"prefix": {"addr": "169.254.0.0", "len": 16}}
-      def is_est(e): return "match" in e and e["match"].get("op") == "in" and e["match"].get("left") == CTS and set(e["match"].get("right", [])) == {"established", "related"}
-      inp = rl.get("input", [])
-      if len(inp) != 5 or inp[0] != [m("==", IIF, "lo"), {"accept": None}] or inp[1] != [m("in", CTS, "invalid"), {"drop": None}] or len(inp[2]) != 2 or not is_est(inp[2][0]) or inp[2][1] != {"accept": None} or inp[3] != [m("==", IIF, "eth0"), m("==", {"payload": {"protocol": "udp", "field": "dport"}}, 443), {"accept": None}] or inp[4] != [{"drop": None}]: sys.exit(1)
-      fwd = rl.get("forward", [])
-      FORB = {("169.254.0.0",16),("127.0.0.0",8),("0.0.0.0",8),("10.0.0.0",8),("172.16.0.0",12),("192.168.0.0",16),("100.64.0.0",10),("224.0.0.0",4),("240.0.0.0",4)}
-      def is_forb_drop(ex):
+      def is_ct(e, want):
+          if "match" not in e: return False
+          mm = e["match"]; r = mm.get("right")
+          got = {r} if isinstance(r, str) else (set(r) if isinstance(r, list) else set())
+          return mm.get("op") in ("in", "==") and mm.get("left") == CTS and got == want
+      inp = [strip_implicit(x) for x in rl.get("input", [])]
+      if len(inp) != 5 or any("mangle" in e for ex in inp for e in ex): sys.exit(1)
+      if inp[0] != [m("==", IIF, "lo"), {"accept": None}] or len(inp[1]) != 2 or not is_ct(inp[1][0], {"invalid"}) or inp[1][1] != {"drop": None} or len(inp[2]) != 2 or not is_ct(inp[2][0], {"established", "related"}) or inp[2][1] != {"accept": None} or inp[3] != [m("==", IIF, "eth0"), m("==", {"payload": {"protocol": "udp", "field": "dport"}}, 443), {"accept": None}] or inp[4] != [{"drop": None}]: sys.exit(1)
+      fwd = [strip_implicit(x) for x in rl.get("forward", [])]
+      if len(fwd) != 7 or any("mangle" in e for i, ex in enumerate(fwd) if i != 3 for e in ex): sys.exit(1)
+      def covers_forb(ex):
           if len(ex) != 3 or ex[0] != m("==", IIF, "tun0") or ex[2] != {"drop": None} or "match" not in ex[1]: return False
           r = ex[1]["match"]
           if r.get("op") != "==" or r.get("left") != IPD or not isinstance(r.get("right"), dict) or "set" not in r["right"]: return False
-          got = {(p["prefix"]["addr"], p["prefix"]["len"]) for p in r["right"]["set"] if isinstance(p, dict) and "prefix" in p}
-          return got == FORB
-      if len(fwd) != 7 or fwd[0] != [m("in", CTS, "invalid"), {"drop": None}] or not is_forb_drop(fwd[1]) or fwd[2] != [m("==", IIF, "tun0"), m("==", OIF, "tun0"), {"drop": None}] or any("accept" in e for e in fwd[3]) or len(fwd[4]) != 5 or fwd[4][0] != m("==", IIF, "eth0") or fwd[4][1] != m("==", OIF, "tun0") or not is_est(fwd[4][2]) or fwd[4][3] != m("==", IPD, VPN) or fwd[4][4] != {"accept": None} or fwd[5] != [m("==", IIF, "tun0"), m("==", OIF, "eth0"), m("==", IPS, VPN), {"accept": None}] or fwd[6] != [{"drop": None}]: sys.exit(1)
-      if rl.get("output", []) != [[m("==", IPD, IMDS), {"drop": None}]]: sys.exit(1)
+          nets = []
+          for item in r["right"]["set"]:
+              if isinstance(item, dict) and "prefix" in item: nets.append(ipaddress.ip_network(f"{item['prefix']['addr']}/{item['prefix']['len']}"))
+              elif isinstance(item, dict) and "range" in item: nets.extend(ipaddress.summarize_address_range(ipaddress.IPv4Address(item["range"][0]), ipaddress.IPv4Address(item["range"][1])))
+          req = ["169.254.0.0/16","127.0.0.0/8","0.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","100.64.0.0/10","224.0.0.0/4","240.0.0.0/4"]
+          return all(any(ipaddress.ip_network(q).subnet_of(n) for n in nets) for q in req)
+      def is_mss_clamp(ex):
+          mangles = [e["mangle"] for e in ex if "mangle" in e]
+          return not any("accept" in e or "drop" in e for e in ex) and len(mangles) == 1 and mangles[0].get("key") == {"tcp option": {"name": "maxseg", "field": "size"}} and mangles[0].get("value") == 1112
+      if len(fwd[0]) != 2 or not is_ct(fwd[0][0], {"invalid"}) or fwd[0][1] != {"drop": None} or not covers_forb(fwd[1]) or fwd[2] != [m("==", IIF, "tun0"), m("==", OIF, "tun0"), {"drop": None}] or not is_mss_clamp(fwd[3]) or len(fwd[4]) != 5 or fwd[4][0] != m("==", IIF, "eth0") or fwd[4][1] != m("==", OIF, "tun0") or not is_ct(fwd[4][2], {"established", "related"}) or fwd[4][3] != m("==", IPD, VPN) or fwd[4][4] != {"accept": None} or fwd[5] != [m("==", IIF, "tun0"), m("==", OIF, "eth0"), m("==", IPS, VPN), {"accept": None}] or fwd[6] != [{"drop": None}]: sys.exit(1)
+      out_r = [strip_implicit(x) for x in rl.get("output", [])]
+      if out_r != [[m("==", IPD, IMDS), {"drop": None}]]: sys.exit(1)
       nch, nrl = load("ip", "jimmyproof_nat")
       pc = nch.get("postrouting")
-      if set(nch) != {"postrouting"} or not pc or pc.get("type") != "nat" or pc.get("hook") != "postrouting" or nrl.get("postrouting", []) != [[m("==", IPS, VPN), m("==", OIF, "eth0"), {"masquerade": None}]]: sys.exit(1)
+      if set(nch) != {"postrouting"} or not pc or pc.get("type") != "nat" or pc.get("hook") != "postrouting" or pc.get("policy") != "accept" or [strip_implicit(x) for x in nrl.get("postrouting", [])] != [[m("==", IPS, VPN), m("==", OIF, "eth0"), {"masquerade": None}]]: sys.exit(1)
   - path: /etc/systemd/system/jimmyproof-server.service
     permissions: '0644'
     content: |
