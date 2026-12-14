@@ -194,9 +194,9 @@ jobs:
           cp target/x86_64-unknown-linux-musl/release/jimmyproof-server ../jimmyproof-server-linux-x86_64
           (cd .. && sha512sum jimmyproof-server-linux-x86_64 > jimmyproof-server-linux-x86_64.sha512)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: jimmyproof-server-linux
+          retention-days: 5
           path: |
             jimmyproof-server-linux-x86_64
             jimmyproof-server-linux-x86_64.sha512
@@ -229,9 +229,26 @@ jobs:
           xcodebuild -project JimmyProof.xcodeproj -scheme JimmyProofApp \
             -destination 'platform=macOS,arch=arm64' CODE_SIGNING_ALLOWED=NO build
 
+  verify-systemd-boot:
+    name: Real systemd + cloud-init + Second-Boot + Secret-Absence E2E (P0 #3 & #5)
+    needs: [verify-lean-and-codegen, verify-rust-and-kani]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jimmyproof-server-linux
+      - name: Run full systemd + cloud-init + Boot 2 + secret-absence E2E
+        run: |
+          chmod +x jimmyproof-server-linux-x86_64 scripts/ci-systemd-boot-test.sh
+          ./scripts/ci-systemd-boot-test.sh ./jimmyproof-server-linux-x86_64
+
   publish-release:
     name: Publish GitHub Release
-    needs: [verify-rust-and-kani, verify-macos-swift]
+    needs: [verify-rust-and-kani, verify-macos-swift, verify-systemd-boot]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
