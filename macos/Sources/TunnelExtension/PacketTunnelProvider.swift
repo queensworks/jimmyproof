@@ -83,6 +83,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                         defer { jp_free_string(pinnedPtr) }
                         let pinnedJson = String(cString: pinnedPtr)
                         do {
+                            try KeychainStore.migrateLegacyTagIfNeeded(for: .clientProfileJson)
                             try KeychainStore.updateIfMatching(expected: template, replacement: pinnedJson, for: .clientProfileJson)
                         } catch {
                             self.log.error("Refusing unpinned session; pin persistence failed: \(error.localizedDescription, privacy: .private)")

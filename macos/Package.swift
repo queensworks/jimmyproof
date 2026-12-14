@@ -11,5 +11,6 @@ let package = Package(
     targets: [
         .target(name: "JimmyProofCore", path: "Sources/JimmyProofCore"),
         .executableTarget(name: "JimmyProofApp", dependencies: ["JimmyProofCore"], path: "Sources/JimmyProofApp"),
+        .testTarget(name: "JimmyProofCoreTests", dependencies: ["JimmyProofCore"], path: "Tests/JimmyProofCoreTests"),
     ]
 )

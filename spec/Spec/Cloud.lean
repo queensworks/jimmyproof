@@ -72,26 +72,28 @@ def renderBootActionYaml : BootAction → String
 private def jpCheckNftScript : String :=
   "#!/usr/bin/env python3\n" ++
   "import ipaddress, json, subprocess, sys\n" ++
-  "def load(fam, tbl):\n" ++
-  "    r = json.loads(subprocess.check_output([\"nft\", \"-j\", \"list\", \"table\", fam, tbl]))[\"nftables\"]\n" ++
-  "    ch = {x[\"chain\"][\"name\"]: x[\"chain\"] for x in r if \"chain\" in x}\n" ++
-  "    rl = {}\n" ++
-  "    for x in r:\n" ++
-  "        if \"rule\" in x: rl.setdefault(x[\"rule\"][\"chain\"], []).append(x[\"rule\"].get(\"expr\", []))\n" ++
-  "    return ch, rl\n" ++
-  "ch, rl = load(\"inet\", \"jimmyproof\")\n" ++
-  "if set(ch) != {\"input\", \"forward\", \"output\"}: sys.exit(1)\n" ++
+  "rs = json.loads(subprocess.check_output([\"nft\", \"-j\", \"list\", \"ruleset\"]))[\"nftables\"]\n" ++
+  "t_objs = [x[\"table\"] for x in rs if \"table\" in x]\n" ++
+  "if any(t.get(\"flags\") for t in t_objs): sys.exit(1)\n" ++
+  "tbls = {(t[\"family\"], t[\"name\"]) for t in t_objs}\n" ++
+  "if len(t_objs) != 2 or tbls != {(\"inet\", \"jimmyproof\"), (\"ip\", \"jimmyproof_nat\")}: sys.exit(1)\n" ++
+  "ch = {}; rl = {}\n" ++
+  "for x in rs:\n" ++
+  "    if \"chain\" in x: c = x[\"chain\"]; ch.setdefault((c[\"family\"], c[\"table\"]), {})[c[\"name\"]] = c\n" ++
+  "    elif \"rule\" in x: r = x[\"rule\"]; rl.setdefault((r[\"family\"], r[\"table\"], r[\"chain\"]), []).append(r.get(\"expr\", []))\n" ++
+  "ich = ch.get((\"inet\", \"jimmyproof\"), {})\n" ++
+  "if set(ich) != {\"input\", \"forward\", \"output\"}: sys.exit(1)\n" ++
   "for n, p in ((\"input\", \"drop\"), (\"forward\", \"drop\"), (\"output\", \"accept\")):\n" ++
-  "    c = ch[n]\n" ++
-  "    if c.get(\"type\") != \"filter\" or c.get(\"hook\") != n or c.get(\"policy\") != p: sys.exit(1)\n" ++
-  "def strip_implicit(ex):\n" ++
+  "    c = ich[n]\n" ++
+  "    if c.get(\"type\") != \"filter\" or c.get(\"hook\") != n or c.get(\"policy\") != p or c.get(\"prio\") != 0: sys.exit(1)\n" ++
+  "def norm(ex, ipv4=False, l4=None):\n" ++
   "    out = []\n" ++
   "    for e in ex:\n" ++
   "        if len(e) != 1: sys.exit(1)\n" ++
   "        k = next(iter(e))\n" ++
   "        if k not in (\"match\", \"drop\", \"accept\", \"mangle\", \"masquerade\"): sys.exit(1)\n" ++
-  "        if k == \"match\" and e[\"match\"].get(\"op\") == \"==\" and e[\"match\"].get(\"left\") in ({\"meta\": {\"key\": \"nfproto\"}}, {\"meta\": {\"key\": \"l4proto\"}}):\n" ++
-  "            continue\n" ++
+  "        if ipv4 and e == {\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"nfproto\"}}, \"right\": \"ipv4\"}}: continue\n" ++
+  "        if l4 and e == {\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"l4proto\"}}, \"right\": l4}}: continue\n" ++
   "        out.append(e)\n" ++
   "    return out\n" ++
   "def m(op, l, r): return {\"match\": {\"op\": op, \"left\": l, \"right\": r}}\n" ++
@@ -103,30 +105,37 @@ private def jpCheckNftScript : String :=
   "    mm = e[\"match\"]; r = mm.get(\"right\")\n" ++
   "    got = {r} if isinstance(r, str) else (set(r) if isinstance(r, list) else set())\n" ++
   "    return mm.get(\"op\") in (\"in\", \"==\") and mm.get(\"left\") == CTS and got == want\n" ++
-  "inp = [strip_implicit(x) for x in rl.get(\"input\", [])]\n" ++
-  "if len(inp) != 5 or any(\"mangle\" in e for ex in inp for e in ex): sys.exit(1)\n" ++
+  "inp_raw = rl.get((\"inet\", \"jimmyproof\", \"input\"), [])\n" ++
+  "if len(inp_raw) != 5: sys.exit(1)\n" ++
+  "inp = [norm(inp_raw[0]), norm(inp_raw[1]), norm(inp_raw[2]), norm(inp_raw[3], l4=\"udp\"), norm(inp_raw[4])]\n" ++
   "if inp[0] != [m(\"==\", IIF, \"lo\"), {\"accept\": None}] or len(inp[1]) != 2 or not is_ct(inp[1][0], {\"invalid\"}) or inp[1][1] != {\"drop\": None} or len(inp[2]) != 2 or not is_ct(inp[2][0], {\"established\", \"related\"}) or inp[2][1] != {\"accept\": None} or inp[3] != [m(\"==\", IIF, \"eth0\"), m(\"==\", {\"payload\": {\"protocol\": \"udp\", \"field\": \"dport\"}}, 443), {\"accept\": None}] or inp[4] != [{\"drop\": None}]: sys.exit(1)\n" ++
-  "fwd = [strip_implicit(x) for x in rl.get(\"forward\", [])]\n" ++
-  "if len(fwd) != 7 or any(\"mangle\" in e for i, ex in enumerate(fwd) if i != 3 for e in ex): sys.exit(1)\n" ++
-  "def covers_forb(ex):\n" ++
+  "fwd_raw = rl.get((\"inet\", \"jimmyproof\", \"forward\"), [])\n" ++
+  "if len(fwd_raw) != 7: sys.exit(1)\n" ++
+  "fwd = [norm(fwd_raw[0]), norm(fwd_raw[1], ipv4=True), norm(fwd_raw[2]), norm(fwd_raw[3], l4=\"tcp\"), norm(fwd_raw[4], ipv4=True), norm(fwd_raw[5], ipv4=True), norm(fwd_raw[6])]\n" ++
+  "def exact_forb(ex):\n" ++
   "    if len(ex) != 3 or ex[0] != m(\"==\", IIF, \"tun0\") or ex[2] != {\"drop\": None} or \"match\" not in ex[1]: return False\n" ++
   "    r = ex[1][\"match\"]\n" ++
   "    if r.get(\"op\") != \"==\" or r.get(\"left\") != IPD or not isinstance(r.get(\"right\"), dict) or \"set\" not in r[\"right\"]: return False\n" ++
   "    nets = []\n" ++
   "    for item in r[\"right\"][\"set\"]:\n" ++
-  "        if isinstance(item, dict) and \"prefix\" in item: nets.append(ipaddress.ip_network(f\"{item['prefix']['addr']}/{item['prefix']['len']}\"))\n" ++
-  "        elif isinstance(item, dict) and \"range\" in item: nets.extend(ipaddress.summarize_address_range(ipaddress.IPv4Address(item[\"range\"][0]), ipaddress.IPv4Address(item[\"range\"][1])))\n" ++
-  "    req = [\"169.254.0.0/16\",\"127.0.0.0/8\",\"0.0.0.0/8\",\"10.0.0.0/8\",\"172.16.0.0/12\",\"192.168.0.0/16\",\"100.64.0.0/10\",\"224.0.0.0/4\",\"240.0.0.0/4\"]\n" ++
-  "    return all(any(ipaddress.ip_network(q).subnet_of(n) for n in nets) for q in req)\n" ++
+  "        if isinstance(item, dict) and set(item) == {\"prefix\"}: nets.append(ipaddress.ip_network(f\"{item['prefix']['addr']}/{item['prefix']['len']}\", strict=True))\n" ++
+  "        elif isinstance(item, dict) and set(item) == {\"range\"} and isinstance(item[\"range\"], list) and len(item[\"range\"]) == 2: nets.extend(ipaddress.summarize_address_range(ipaddress.IPv4Address(item[\"range\"][0]), ipaddress.IPv4Address(item[\"range\"][1])))\n" ++
+  "        else: return False\n" ++
+  "    req = [ipaddress.ip_network(q) for q in (\"169.254.0.0/16\",\"127.0.0.0/8\",\"0.0.0.0/8\",\"10.0.0.0/8\",\"172.16.0.0/12\",\"192.168.0.0/16\",\"100.64.0.0/10\",\"224.0.0.0/4\",\"240.0.0.0/4\")]\n" ++
+  "    return list(ipaddress.collapse_addresses(nets)) == list(ipaddress.collapse_addresses(req))\n" ++
   "def is_mss_clamp(ex):\n" ++
-  "    mangles = [e[\"mangle\"] for e in ex if \"mangle\" in e]\n" ++
-  "    return not any(\"accept\" in e or \"drop\" in e for e in ex) and len(mangles) == 1 and mangles[0].get(\"key\") == {\"tcp option\": {\"name\": \"maxseg\", \"field\": \"size\"}} and mangles[0].get(\"value\") == 1112\n" ++
-  "if len(fwd[0]) != 2 or not is_ct(fwd[0][0], {\"invalid\"}) or fwd[0][1] != {\"drop\": None} or not covers_forb(fwd[1]) or fwd[2] != [m(\"==\", IIF, \"tun0\"), m(\"==\", OIF, \"tun0\"), {\"drop\": None}] or not is_mss_clamp(fwd[3]) or len(fwd[4]) != 5 or fwd[4][0] != m(\"==\", IIF, \"eth0\") or fwd[4][1] != m(\"==\", OIF, \"tun0\") or not is_ct(fwd[4][2], {\"established\", \"related\"}) or fwd[4][3] != m(\"==\", IPD, VPN) or fwd[4][4] != {\"accept\": None} or fwd[5] != [m(\"==\", IIF, \"tun0\"), m(\"==\", OIF, \"eth0\"), m(\"==\", IPS, VPN), {\"accept\": None}] or fwd[6] != [{\"drop\": None}]: sys.exit(1)\n" ++
-  "out_r = [strip_implicit(x) for x in rl.get(\"output\", [])]\n" ++
-  "if out_r != [[m(\"==\", IPD, IMDS), {\"drop\": None}]]: sys.exit(1)\n" ++
-  "nch, nrl = load(\"ip\", \"jimmyproof_nat\")\n" ++
-  "pc = nch.get(\"postrouting\")\n" ++
-  "if set(nch) != {\"postrouting\"} or not pc or pc.get(\"type\") != \"nat\" or pc.get(\"hook\") != \"postrouting\" or pc.get(\"policy\") != \"accept\" or [strip_implicit(x) for x in nrl.get(\"postrouting\", [])] != [[m(\"==\", IPS, VPN), m(\"==\", OIF, \"eth0\"), {\"masquerade\": None}]]: sys.exit(1)"
+  "    if len(ex) != 3 or \"match\" not in ex[0] or \"match\" not in ex[1] or \"mangle\" not in ex[2]: return False\n" ++
+  "    f0 = ex[0][\"match\"]; f1 = ex[1][\"match\"]; mg = ex[2][\"mangle\"]\n" ++
+  "    if f0.get(\"op\") != \"==\" or f0.get(\"right\") != \"syn\" or not isinstance(f0.get(\"left\"), dict) or \"&\" not in f0[\"left\"]: return False\n" ++
+  "    ba = f0[\"left\"][\"&\"]; mask = ba[1] if isinstance(ba, list) and len(ba) == 2 and ba[0] == {\"payload\": {\"protocol\": \"tcp\", \"field\": \"flags\"}} else None\n" ++
+  "    mask_ok = (isinstance(mask, list) and set(mask) == {\"syn\", \"rst\"}) or (isinstance(mask, dict) and \"|\" in mask and isinstance(mask[\"|\"], list) and set(mask[\"|\"]) == {\"syn\", \"rst\"})\n" ++
+  "    mss = {\"tcp option\": {\"name\": \"maxseg\", \"field\": \"size\"}}\n" ++
+  "    return mask_ok and f1 == {\"op\": \">\", \"left\": mss, \"right\": 1112} and mg == {\"key\": mss, \"value\": 1112}\n" ++
+  "if len(fwd[0]) != 2 or not is_ct(fwd[0][0], {\"invalid\"}) or fwd[0][1] != {\"drop\": None} or not exact_forb(fwd[1]) or fwd[2] != [m(\"==\", IIF, \"tun0\"), m(\"==\", OIF, \"tun0\"), {\"drop\": None}] or not is_mss_clamp(fwd[3]) or len(fwd[4]) != 5 or fwd[4][0] != m(\"==\", IIF, \"eth0\") or fwd[4][1] != m(\"==\", OIF, \"tun0\") or not is_ct(fwd[4][2], {\"established\", \"related\"}) or fwd[4][3] != m(\"==\", IPD, VPN) or fwd[4][4] != {\"accept\": None} or fwd[5] != [m(\"==\", IIF, \"tun0\"), m(\"==\", OIF, \"eth0\"), m(\"==\", IPS, VPN), {\"accept\": None}] or fwd[6] != [{\"drop\": None}]: sys.exit(1)\n" ++
+  "out_raw = rl.get((\"inet\", \"jimmyproof\", \"output\"), [])\n" ++
+  "if [norm(x, ipv4=True) for x in out_raw] != [[m(\"==\", IPD, IMDS), {\"drop\": None}]]: sys.exit(1)\n" ++
+  "nch = ch.get((\"ip\", \"jimmyproof_nat\"), {}); pc = nch.get(\"postrouting\")\n" ++
+  "if set(nch) != {\"postrouting\"} or not pc or pc.get(\"type\") != \"nat\" or pc.get(\"hook\") != \"postrouting\" or pc.get(\"policy\") != \"accept\" or pc.get(\"prio\") != 100 or [norm(x) for x in rl.get((\"ip\", \"jimmyproof_nat\", \"postrouting\"), [])] != [[m(\"==\", IPS, VPN), m(\"==\", OIF, \"eth0\"), {\"masquerade\": None}]]: sys.exit(1)"
 
 def renderCloudInitBody (url sha512 nftConf serverJson : String) : String :=
   let plan := sealedBootPlan nftConf url sha512
@@ -161,7 +170,8 @@ write_files:
       ExecStartPre=+{nftPolicyCheckCmd}
       ExecStartPre=+/usr/bin/sha512sum -c /etc/jimmyproof/server.sha512
       ExecStart=/usr/local/bin/jimmyproof-server %d/server.json
-      Restart=always
+      ExecStartPost=+/bin/rm -f /etc/jimmyproof/server.json
+      Restart=no
       NoNewPrivileges=yes
       ProtectSystem=strict
       ProtectHome=yes

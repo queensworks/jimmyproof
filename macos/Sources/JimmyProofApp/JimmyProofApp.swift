@@ -20,8 +20,23 @@ final class VPNViewModel: ObservableObject {
     @Published var releaseUrlInput = ""
     @Published var releaseSha512Input = ""
     @Published var showSetup = false
-    @Published var storageBlocked = false
+    @Published var activeBoxUnreadable = false
+    @Published var pendingBoxUnreadable = false
+    @Published var clearMarkerState: InventoryRetirement.ClearMarkerState = .absent
+    @Published var confirmClearInventory = false
+    @Published var requireFreshConflictConfirmation = false
     @Published var errorMessage: String?
+
+    var inventoryConflict: InventoryRetirement.Conflict? {
+        InventoryRetirement.preflight(
+            activeBox: activeBox,
+            pendingBox: pendingBox,
+            activeBoxUnreadable: activeBoxUnreadable,
+            clearMarker: clearMarkerState
+        )
+    }
+    var storageBlocked: Bool { activeBoxUnreadable || pendingBoxUnreadable || clearMarkerState != .absent }
+    var needsManualInventoryClear: Bool { storageBlocked || inventoryConflict != nil }
 
     let regions = ["nyc3", "sfo3", "ams3", "fra1", "lon1", "sgp1"]
     private let log = Logger(subsystem: "com.jimmyproof.vpn.app", category: "app")
@@ -39,21 +54,31 @@ final class VPNViewModel: ObservableObject {
         releaseUrlInput = KeychainStore.load(for: .releaseUrl) ?? ""
         releaseSha512Input = KeychainStore.load(for: .releaseSha512) ?? ""
         showSetup = !isConfigured
-        activeBox = loadBox(.activeBoxJson, label: "saved box")
-        pendingBox = loadBox(.pendingBoxJson, label: "pending box")
+        activeBox = loadBox(.activeBoxJson, label: "saved box", unreadable: &activeBoxUnreadable)
+        pendingBox = loadBox(.pendingBoxJson, label: "pending box", unreadable: &pendingBoxUnreadable)
+        do {
+            if let raw = try KeychainStore.loadStrict(for: .inventoryClearInProgress) {
+                let plan = try JSONDecoder().decode(InventoryRetirement.ClearPlan.self, from: Data(raw.utf8))
+                clearMarkerState = .inProgress(plan)
+                errorMessage = "Previous inventory clearance did not finish; confirm DigitalOcean is empty and complete Clear Records."
+            }
+        } catch {
+            clearMarkerState = .unreadable
+            errorMessage = "Unreadable clearance marker; refusing automated deployment or deletion: \(error.localizedDescription)"
+        }
         _ = NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.syncCurrentManagerStatus() }
         }
-        log.info("JimmyProofApp init: configured=\(self.isConfigured) activeBox=\(self.activeBox != nil) pendingBox=\(self.pendingBox != nil)")
+        log.notice("JimmyProofApp init: configured=\(self.isConfigured) activeBox=\(self.activeBox != nil) pendingBox=\(self.pendingBox != nil) unreadable=\(self.storageBlocked)")
         Task { @MainActor in await self.loadManagerOnce() }
     }
 
-    private func loadBox<T: Decodable>(_ key: KeychainStore.Key, label: String) -> T? {
+    private func loadBox<T: Decodable>(_ key: KeychainStore.Key, label: String, unreadable: inout Bool) -> T? {
         do {
             guard let raw = try KeychainStore.loadStrict(for: key) else { return nil }
             return try JSONDecoder().decode(T.self, from: Data(raw.utf8))
         } catch {
-            storageBlocked = true
+            unreadable = true
             errorMessage = "Unreadable \(label) record; refusing new deployment: \(error.localizedDescription)"
             return nil
         }
@@ -94,7 +119,13 @@ final class VPNViewModel: ObservableObject {
                     if let err {
                         Task { @MainActor in
                             self?.log.error("Tunnel disconnect error: \(err.localizedDescription, privacy: .private)")
-                            if self?.isBootRetrying == false { self?.errorMessage = err.localizedDescription }
+                            if self?.isBootRetrying == false {
+                                if self?.activeBox != nil && err.localizedDescription.contains("deadline has elapsed") {
+                                    self?.errorMessage = "Handshake timed out (transient network drop or unreachable box). Retry connecting, or check DigitalOcean before replacing."
+                                } else {
+                                    self?.errorMessage = err.localizedDescription
+                                }
+                            }
                         }
                     }
                 }
@@ -152,13 +183,15 @@ final class VPNViewModel: ObservableObject {
             let box: DeployedBox
             var freshlyCreated = false
             if let existing = activeBox {
-                guard KeychainStore.load(for: .clientProfileJson) != nil else {
-                    throw NSError(domain: "JimmyProof", code: 12, userInfo: [NSLocalizedDescriptionKey: "Client identity missing; burn box and spin up fresh."])
+                guard let _ = try KeychainStore.loadStrict(for: .clientProfileJson) else {
+                    throw NSError(domain: "JimmyProof", code: 12, userInfo: [NSLocalizedDescriptionKey: "Client profile not found in Keychain; verify Keychain access or replace deployment."])
                 }
+                // JP-34: Explicitly migrate any pre-d1e6fee untagged Keychain profile before starting the tunnel.
+                try KeychainStore.migrateLegacyTagIfNeeded(for: .clientProfileJson)
                 box = existing
             } else {
-                guard pendingBox == nil else {
-                    throw NSError(domain: "JimmyProof", code: 13, userInfo: [NSLocalizedDescriptionKey: "Reconcile and burn pending box before starting a new deployment."])
+                guard pendingBox == nil && !storageBlocked else {
+                    throw NSError(domain: "JimmyProof", code: 13, userInfo: [NSLocalizedDescriptionKey: "Reconcile and burn pending/unreadable box records before starting a new deployment."])
                 }
                 guard let token = KeychainStore.load(for: .doApiToken), !token.isEmpty,
                       let url = KeychainStore.load(for: .releaseUrl), !url.isEmpty,
@@ -169,8 +202,10 @@ final class VPNViewModel: ObservableObject {
                 }
 
                 statusText = "1/3 · Minting fresh ephemeral lock & booting \(selectedRegion)…"
-                log.info("connectOrSpinUp: minting ephemeral identity for region \(self.selectedRegion, privacy: .public)")
                 let (clientJson, cloudInit) = try mintEphemeralDeployment(url: url, sha512: sha)
+                // JP-30: Never log raw URLs; log only the validated 12-hex SHA-512 prefix after mint validation succeeds.
+                let shaPrefix = String(sha.prefix(12))
+                log.notice("connectOrSpinUp: minted ephemeral identity for region \(self.selectedRegion, privacy: .public) sha512=\(shaPrefix, privacy: .public)…")
                 try KeychainStore.save(clientJson, for: .clientProfileJson)
 
                 let spinStart = Date()
@@ -192,7 +227,7 @@ final class VPNViewModel: ObservableObject {
                 try await Task.sleep(nanoseconds: 20_000_000_000)
                 isBootRetrying = true
                 defer { isBootRetrying = false }
-                let maxAttempts = 6
+                let maxAttempts = 10
                 for attempt in 1...maxAttempts {
                     errorMessage = nil
                     statusText = "3/3 · MLKEM1024 + ML-DSA-87 handshake (\(attempt)/\(maxAttempts))…"
@@ -229,32 +264,58 @@ final class VPNViewModel: ObservableObject {
         }
     }
 
+    /// Revokes local client credentials, stops & disables all tunnel managers, and confirms shutdown (JP-16).
+    private func revokeLocalIdentityAndConfirmShutdown() async throws {
+        try KeychainStore.delete(for: .clientProfileJson)
+        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        for mgr in managers {
+            mgr.connection.stopVPNTunnel()
+            mgr.isEnabled = false
+            try await mgr.saveToPreferences()
+        }
+        var shutdownConfirmed = false
+        for _ in 0..<20 {
+            let current = try await NETunnelProviderManager.loadAllFromPreferences()
+            let stillUp = current.contains { $0.connection.status != .disconnected && $0.connection.status != .invalid }
+            if !stillUp { shutdownConfirmed = true; break }
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+        guard shutdownConfirmed else {
+            throw NSError(domain: "JimmyProof", code: 15, userInfo: [NSLocalizedDescriptionKey: "Local VPN tunnel did not confirm shutdown; retry Burn Box."])
+        }
+    }
+
     func disconnectAndDestroy() async {
         isBusy = true; errorMessage = nil; statusText = "Revoking identity & burning box…"
-        log.info("disconnectAndDestroy: starting burn (activeBox=\(self.activeBox != nil), pendingBox=\(self.pendingBox != nil))")
+        log.notice("disconnectAndDestroy: starting burn (activeBox=\(self.activeBox != nil), pendingBox=\(self.pendingBox != nil), unreadable=\(self.storageBlocked))")
         do {
-            // 1. Revoke local identity & disable VPN manager FIRST so the old profile can never reconnect (JP-16)
-            try KeychainStore.delete(for: .clientProfileJson)
-            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-            for mgr in managers {
-                mgr.connection.stopVPNTunnel()
-                mgr.isEnabled = false
-                try await mgr.saveToPreferences()
-            }
-            for _ in 0..<10 {
-                let stillUp = ((try? await NETunnelProviderManager.loadAllFromPreferences()) ?? [])
-                    .contains { $0.connection.status != .disconnected && $0.connection.status != .invalid }
-                if !stillUp { break }
-                try? await Task.sleep(nanoseconds: 250_000_000)
-            }
+            // 1. Revoke local identity & confirm tunnel shutdown FIRST so the old profile can never reconnect (JP-16)
+            try await revokeLocalIdentityAndConfirmShutdown()
             guard let token = KeychainStore.load(for: .doApiToken), !token.isEmpty else {
                 errorMessage = "Identity revoked locally; save DO API token to burn remote box."; isBusy = false; return
             }
-            // 2. Reconcile & destroy remote DigitalOcean resources; retain local records on failure.
-            // If activeBox and pendingBox share a tag (crash during promotion), destroy ONLY the known activeBox ID.
+            // 2. Pre-delete conflict & ambiguity checks BEFORE any provider deletion (zero provider deletes on conflict).
+            if let conflict = InventoryRetirement.preflight(
+                activeBox: activeBox,
+                pendingBox: pendingBox,
+                activeBoxUnreadable: activeBoxUnreadable,
+                clearMarker: clearMarkerState
+            ) {
+                switch conflict {
+                case .clearInProgress:
+                    throw NSError(domain: "JimmyProof", code: 19, userInfo: [NSLocalizedDescriptionKey: "Previous inventory clearance did not finish; refusing automated deletion. Verify DigitalOcean is empty and complete Clear Records."])
+                case .clearMarkerUnreadable:
+                    throw NSError(domain: "JimmyProof", code: 20, userInfo: [NSLocalizedDescriptionKey: "Clearance marker is unreadable; refusing automated deletion. Verify DigitalOcean state and clear the unreadable marker."])
+                case .conflictingSameTagIds:
+                    throw NSError(domain: "JimmyProof", code: 18, userInfo: [NSLocalizedDescriptionKey: "Conflicting active and pending box IDs share the same tag; refusing automated deletion. Verify and delete in DigitalOcean before clearing."])
+                case .unreadableActiveIdlessPending:
+                    throw NSError(domain: "JimmyProof", code: 16, userInfo: [NSLocalizedDescriptionKey: "Saved active box record is unreadable and pending box has no authoritative Droplet ID; verify and delete in DigitalOcean before clearing."])
+                }
+            }
+            // 3. Reconcile & destroy remote DigitalOcean resources; retain local/unreadable records on failure.
             if let box = activeBox {
                 try await DigitalOceanAPI(token: token).destroyBox(box)
-                if let pending = pendingBox, pending.boxTag == box.boxTag {
+                if let pending = pendingBox, InventoryRetirement.canClearPendingAlongsideActive(active: box, pending: pending) {
                     try KeychainStore.delete(for: .pendingBoxJson)
                     pendingBox = nil
                 }
@@ -266,11 +327,75 @@ final class VPNViewModel: ObservableObject {
                 try KeychainStore.delete(for: .pendingBoxJson)
                 pendingBox = nil
             }
-            log.info("disconnectAndDestroy: completed cleanly")
+            guard !activeBoxUnreadable && !pendingBoxUnreadable else {
+                throw NSError(domain: "JimmyProof", code: 17, userInfo: [NSLocalizedDescriptionKey: "Unreadable saved box record retained; verify no Droplet/Firewall remains in DigitalOcean before clearing."])
+            }
+            log.notice("disconnectAndDestroy: completed cleanly")
             statusText = "Box burned · Identity revoked"
         } catch {
             log.error("disconnectAndDestroy failed: \(error.localizedDescription, privacy: .private)")
             errorMessage = "Burn incomplete: \(error.localizedDescription)"
+        }
+        isBusy = false
+    }
+
+    func clearConflictingOrUnreadableRecordsAfterConfirmation() async {
+        guard confirmClearInventory else { return }
+        isBusy = true; errorMessage = nil; statusText = "Clearing targeted inventory records…"
+        do {
+            let baseConflict = InventoryRetirement.preflight(
+                activeBox: activeBox,
+                pendingBox: pendingBox,
+                activeBoxUnreadable: activeBoxUnreadable,
+                clearMarker: .absent
+            )
+            let plan: InventoryRetirement.ClearPlan
+            do {
+                plan = try InventoryRetirement.resolveClearPlan(
+                    clearMarker: clearMarkerState,
+                    activeBoxUnreadable: activeBoxUnreadable,
+                    pendingBoxUnreadable: pendingBoxUnreadable,
+                    inventoryConflictWithoutMarker: baseConflict,
+                    confirmedFreshConflictClear: requireFreshConflictConfirmation
+                )
+            } catch InventoryRetirement.ResumeError.stalePlanConflictsWithCurrentInventory {
+                confirmClearInventory = false
+                requireFreshConflictConfirmation = true
+                throw NSError(domain: "JimmyProof", code: 21, userInfo: [NSLocalizedDescriptionKey: "Stored clearance plan conflicts with current inventory (would leave an ID-less or conflicting pending record). Verify DigitalOcean is empty and re-confirm to clear both records."])
+            }
+            // Revoke local credentials and confirm tunnel shutdown BEFORE clearing any active box record.
+            if plan.clearActive {
+                try await revokeLocalIdentityAndConfirmShutdown()
+            }
+            try InventoryRetirement.executeCrashSafeClear(
+                plan: plan,
+                saveMarker: { p in
+                    let raw = String(decoding: try JSONEncoder().encode(p), as: UTF8.self)
+                    try KeychainStore.save(raw, for: .inventoryClearInProgress)
+                    self.clearMarkerState = .inProgress(p)
+                },
+                deletePending: {
+                    try KeychainStore.delete(for: .pendingBoxJson)
+                    self.pendingBox = nil
+                    self.pendingBoxUnreadable = false
+                },
+                deleteActive: {
+                    try KeychainStore.delete(for: .activeBoxJson)
+                    self.activeBox = nil
+                    self.activeBoxUnreadable = false
+                },
+                deleteMarker: {
+                    try KeychainStore.delete(for: .inventoryClearInProgress)
+                    self.clearMarkerState = .absent
+                }
+            )
+            confirmClearInventory = false
+            requireFreshConflictConfirmation = false
+            errorMessage = nil
+            statusText = activeBox == nil ? "Unbolted · No Box" : "Box Warm · Disconnected"
+            log.notice("clearConflictingOrUnreadableRecordsAfterConfirmation: cleared targeted records (pending=\(plan.clearPending), active=\(plan.clearActive))")
+        } catch {
+            errorMessage = "Failed to clear inventory records: \(error.localizedDescription)"
         }
         isBusy = false
     }
@@ -352,6 +477,20 @@ struct JimmyProofApp: App {
                         Label(vm.pendingBox != nil ? "Reconcile & Burn Pending Box" : "Burn Box & Revoke Keys (~2s)", systemImage: "flame.fill")
                             .frame(maxWidth: .infinity)
                     }.disabled(vm.isBusy)
+                }
+
+                if vm.needsManualInventoryClear {
+                    if !vm.confirmClearInventory {
+                        Button(role: .destructive) { vm.confirmClearInventory = true } label: {
+                            Label("Clear Conflicting/Unreadable Records…", systemImage: "exclamationmark.triangle")
+                                .frame(maxWidth: .infinity)
+                        }.disabled(vm.isBusy)
+                    } else {
+                        Button(role: .destructive) { Task { await vm.clearConflictingOrUnreadableRecordsAfterConfirmation() } } label: {
+                            Label("Confirm: Verified DO Empty — Clear", systemImage: "trash.fill")
+                                .frame(maxWidth: .infinity)
+                        }.disabled(vm.isBusy)
+                    }
                 }
 
                 if let err = vm.errorMessage {
